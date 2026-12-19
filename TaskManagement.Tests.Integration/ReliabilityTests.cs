@@ -53,9 +53,10 @@ public sealed class ReliabilityTests
         var survivorEvent = await WaitForEventAsync(task.Id, timeoutSeconds: 45);
         Assert.Contains(survivorEvent, e => e.EventType == "Created");
 
-        // 5. The outbox is fully drained afterwards
-        var undelivered = await _stack.RunPsqlAsync(
-            "SELECT count(*) FROM \"OutboxMessages\" WHERE \"DeliveredAt\" IS NULL;");
+        // 5. The outbox must fully drain eventually. Do not check right after step 4:
+        // the event can arrive via the fast sync channel while the dispatcher still
+        // has queued messages to publish (5s poll cycle), so poll until the deadline.
+        var undelivered = await WaitforOutboxToDrainAsync(timeoutSeconds: 30);
         Assert.Equal("0", undelivered.Trim());
     }
 
@@ -89,6 +90,22 @@ public sealed class ReliabilityTests
         // 4. After the listener comes back the event arrives via RabbitMQ
         var events = await WaitForEventAsync(task.Id, timeoutSeconds: 45);
         Assert.Contains(events, e => e.EventType == "Created");
+    }
+
+    /// <summary>Polls the database until no undelivered outbox messages remain.</summary>
+    private async Task<string> WaitforOutboxToDrainAsync(int timeoutSeconds)
+    {
+        const string sql = "SELECT count(*) FROM \"OutboxMessages\" WHERE \"DeliveredAt\" IS NULL;";
+
+        var deadline = DateTime.UtcNow.AddSeconds(timeoutSeconds);
+        string count = "";
+        while (DateTime.UtcNow < deadline)
+        {
+            count = (await _stack.RunPsqlAsync(sql)).Trim();
+            if (count == "0") return count;
+            await Task.Delay(2000);
+        }
+        return count;
     }
 
     /// <summary>Polls the listener until an event for the given task appears or times out.</summary>
