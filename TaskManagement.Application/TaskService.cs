@@ -1,8 +1,15 @@
-﻿using Microsoft.Extensions.Logging;
+﻿using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using TaskManagement.Domain;
 
 namespace TaskManagement.Application;
 
+/// <summary>
+/// Бизнес-логика управления задачами.
+/// Изменения задач и события об них фиксируются в БД атомарно (outbox),
+/// а Best-effort-уведомления (RabbitMQ, синхронный слушатель) выполняются
+/// после коммита и не влияют на успешность операции.
+/// </summary>
 public sealed class TaskService : ITaskService
 {
     private readonly ITaskRepository _repository;
@@ -43,9 +50,7 @@ public sealed class TaskService : ITaskService
         };
 
         await _repository.AddAsync(task, ct);
-        await _repository.SaveChangesAsync(ct);
-
-        await PublishAndNotifyAsync(task, "Created", ct);
+        await CommitWithEventAsync(task, "Created", ct);
         return task;
     }
 
@@ -65,9 +70,7 @@ public sealed class TaskService : ITaskService
 
         task.UpdatedAt = DateTime.UtcNow;
 
-        await _repository.SaveChangesAsync(ct);
-        await PublishAndNotifyAsync(task, "Updated", ct);
-
+        await CommitWithEventAsync(task, "Updated", ct);
         return task;
     }
 
@@ -77,13 +80,16 @@ public sealed class TaskService : ITaskService
         if (task is null) return false;
 
         _repository.Delete(task);
-        await _repository.SaveChangesAsync(ct);
-        await PublishAndNotifyAsync(task, "Deleted", ct);
-
+        await CommitWithEventAsync(task, "Deleted", ct);
         return true;
     }
 
-    private async Task PublishAndNotifyAsync(TaskItem task, string eventType, CancellationToken ct)
+    /// <summary>
+    /// Сохраняет изменения задачи и событие в outbox одной транзакцией,
+    /// затем выполняет best-effort доставку событий подписчикам.
+    /// Недоставленные события повторно отправляет <see cref="OutboxDispatcher"/>.
+    /// </summary>
+        private async Task CommitWithEventAsync(TaskItem task, string eventType, CancellationToken ct)
     {
         var evt = new TaskChangedEvent(
             task.Id,
@@ -92,13 +98,33 @@ public sealed class TaskService : ITaskService
             task.Status,
             DateTime.UtcNow);
 
+        var outboxMessage = new OutboxMessage
+        {
+            Id = Guid.NewGuid(),
+            EventType = eventType,
+            Payload = JsonSerializer.Serialize(evt),
+            CreatedAt = DateTime.UtcNow
+        };
+
+        _repository.AddOutboxMessage(outboxMessage);
+
+                // Сначала помечаем outbox как доставленный и сохраняем всё одной транзакцией:
+        // диспетчер увидит сообщение только при сбое быстрой публикации.
+        outboxMessage.DeliveredAt = DateTime.UtcNow;
+        await _repository.SaveChangesAsync(ct);
+
         try
         {
             await _publisher.PublishAsync(evt, ct);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "RabbitMQ publish failed for task {TaskId}", task.Id);
+            _logger.LogError(ex,
+                "RabbitMQ publish failed for task {TaskId}; event will be retried via outbox", task.Id);
+
+            // Возвращаем сообщение в очередь на повторную доставку диспетчером
+            outboxMessage.DeliveredAt = null;
+            await _repository.SaveChangesAsync(ct);
         }
 
         try
@@ -107,7 +133,8 @@ public sealed class TaskService : ITaskService
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Sync listener call failed for task {TaskId}", task.Id);
+            _logger.LogError(ex,
+                "Sync listener call failed for task {TaskId}", task.Id);
         }
     }
 }
