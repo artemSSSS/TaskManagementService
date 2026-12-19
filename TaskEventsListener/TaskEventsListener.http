@@ -1,0 +1,6 @@
+@TaskEventsListener_HostAddress = http://localhost:5100
+
+GET {{TaskEventsListener_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

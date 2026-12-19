@@ -1,0 +1,9 @@
+﻿bin/
+obj/
+.vs/
+*.user
+*.suo
+.idea/
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
