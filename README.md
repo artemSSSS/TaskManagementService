@@ -17,7 +17,7 @@ Backend-сервис управления задачами + сервис-слу
 
 | Что | Адрес |
 |---|---|
-| Swagger API (только Development) | http://localhost:8080/swagger |
+| API задач | http://localhost:8080/api/tasks |
 | Healthcheck API (БД + всё сразу) | http://localhost:8080/health |
 | Healthcheck слушателя (проверяет RabbitMQ) | http://localhost:8081/health |
 | Накопленные события у слушателя | http://localhost:8081/api/task-events |
@@ -126,13 +126,52 @@ curl -X POST http://localhost:8080/api/tasks \
     docker compose exec postgres psql -U postgres -d tasks -c \
       'SELECT count(*) FROM "OutboxMessages" WHERE "DeliveredAt" IS NULL;'
 
-### TC-8. Unit-тесты
+### TC-8. Деградация слушателя: задача создаётся, синхронный вызов не ломает операцию
+
+Гасим слушателя, создаём задачу — API обязан ответить 201 (событие уйдёт в outbox,
+синхронный вызов отработает в retry и падает без влияния на запрос).
+
+    # 1. Уронить слушателя
+    docker compose stop listener
+
+    # 2. Создать задачу — ожидаем 201 и быстрый ответ (менее 1 секунды)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
+      -ContentType "application/json" `
+      -Body '{"title":"Listener down","description":"Sync notify must not break the request"}'
+    $sw.Stop(); $sw.ElapsedMilliseconds   # синхронный канал уходит в фон, ответ не ждёт его
+
+    # 3. Healthcheck слушателя честно показывает деградацию
+    Invoke-RestMethod http://localhost:8081/health
+
+    # 4. Вернуть слушателя — RabbitMQ-канал дооставит событие
+    docker compose start listener
+    Start-Sleep -Seconds 15
+    docker compose logs listener | Select-String "Listener down"
+    # => "RabbitMQ task event received: Created ... Listener down ..."
+
+    # 5. В логах API будет warning о неудачном sync-уведомлении —
+    #    это ожидаемо и помечено как некритичное:
+    docker compose logs api | Select-String "Sync listener notification failed"
+
+### TC-9. Unit-тесты
 
     dotnet test
 
-Ожидаемый результат: **7 passed**, включая тесты сценариев отказов:
-отказ RabbitMQ и отказ слушателя не ломают операцию с задачей, событие остаётся в outbox
-для гарантированного ретрая.
+Ожидаемый результат: **31 passed**, 0 failed. Покрытые области:
+
+| Файл тестов | Что проверяет | Кейсов |
+|---|---|---|
+| `TaskServiceTests` | CRUD, частичные обновления, отказ RabbitMQ/слушателя не ломают операцию, событие остаётся в outbox, медленный слушатель не задерживает ответ | 10 |
+| `OutboxDispatcherTests` | доставка и пометка, возврат в очередь при сбое публикации, битый payload не блокирует цикл, пустая очередь | 4 |
+| `EventSerializationTests` | round-trip payload события без потерь (все типы событий и статусы) | 5 |
+| `EventStoreTests` | лимит 1000 событий с вытеснением старых, хронологический порядок, работа из 4 потоков | 4 |
+| `ContractValidationTests` | наличие `[Required]`/`[StringLength]` на контрактах, nullable-статус для partial update, маппинг `TaskResponse` | 8 |
+
+Запуск отдельных групп:
+
+    dotnet test --filter "FullyQualifiedName~OutboxDispatcherTests"
+    dotnet test --filter "FullyQualifiedName~EventStoreTests"
 
 ### Очистка
 
@@ -143,11 +182,11 @@ curl -X POST http://localhost:8080/api/tasks \
 ## Архитектура
 
 - **TaskManagement.Domain** — чистые сущности: `TaskItem`, `OutboxMessage`, `TaskChangedEvent`. Ни от чего не зависит.
-- **TaskManagement.Application** — интерфейсы репозиториев, бизнес-логика `TaskService`, фоновый `OutboxDispatcher` (гарантированная доставка). Зависит только от Domain + абстракций DI/Logging.
+- **TaskManagement.Application** — интерфейсы репозиториев, бизнес-логика `TaskService`, фоновый `OutboxDispatcher` (гарантированная доставка), фоновая best-effort отправка sync-уведомлений. Зависит только от Domain + абстракций DI/Logging.
 - **TaskManagement.Infrastructure** — реализации: EF Core (`EfTaskRepository`, `EfOutboxRepository` с `FOR UPDATE SKIP LOCKED`), надёжный `RabbitMqPublisher`, HTTP-клиент `SyncEventClient`, EF-миграции.
-- **TaskManagement.Api** — контроллеры, DataAnnotations-валидация, глобальный обработчик исключений (ProblemDetails), healthchecks, Swagger (только Dev), OpenTelemetry.
+- **TaskManagement.Api** — контроллеры, DataAnnotations-валидация, глобальный обработчик исключений (ProblemDetails), healthchecks, OpenTelemetry.
 - **TaskEventsListener** — отдельный сервис: REST endpoint для синхронных уведомлений + RabbitMQ consumer (manual ack, авто-reconnect), ограниченный in-memory EventStore (max 1000 событий).
-- **TaskManagement.Tests** — unit-тесты `TaskService` (CRUD, частично обновления, отказные сценарии доставки).
+- **TaskManagement.Tests** — 31 unit-тест без внешних зависимостей: `TaskService` (CRUD, частичные обновления, отказные сценарии доставки), `OutboxDispatcher` (гарантированная доставка и ретраи), сериализация payload события, `EventStore` слушателя (лимит памяти и потокобезопасность), контракты API (валидационные атрибуты и маппинг DTO).
 
 ## Надёжность (production-grade решения)
 
@@ -163,19 +202,40 @@ curl -X POST http://localhost:8080/api/tasks \
    на старте и не перестаёт работать навсегда), heartbeat 30s, подтверждение каждой публикации.
 5. **Consumer с manual ack.** Сообщение подтверждается только после успешной обработки;
    при ошибке — nack + requeue. Consumer-цикл автоматически переподключается к брокеру.
-6. **Retry синхронного вызова.** `StandardResilienceHandler` (exponential backoff) на временные
-   сбои слушателя; таймаут 10 секунд.
+6. **Синхронный канал не блокирует ответ пользователя.** Уведомление слушателю уходит в фон:
+   при недоступном слушателе API отвечает за миллисекунды, а не ждёт все retry до таймаута
+   (`StandardResilienceHandler`, exponential backoff, таймаут HttpClient 10 с). Завершение
+   фоновых уведомлений обрабатывается при graceful shutdown.
 7. **Отказ delivery не влияет на бизнес-операцию.** Если RabbitMQ или слушатель недоступны,
    запрос пользователя всё равно завершается успехом — событие ждёт своей очереди в outbox.
 8. **EF-миграции вместо EnsureCreated.** Схема БД версионируется (`Database.Migrate()` при старте).
 9. **Healthchecks** `/health`: API проверяет доступность PostgreSQL, слушатель — состояние RabbitMQ.
 10. **Observability**: structured logging в обоих сервисах, OpenTelemetry-трассировки с именем сервиса.
 
+### Как это проверено
+
+| Пункт | Unit-тесты | Живой прогон (docker) |
+|---|---|---|
+| 1. Transactional outbox | `TaskServiceTests` | TC-7 |
+| 2. Гарантированная доставка (at-least-once) | `OutboxDispatcherTests` | TC-7, TC-8 |
+| 3. Отсутствие дублей при healthy-брокере | `OutboxDispatcherTests` | TC-5 |
+| 4. Резильентный RabbitMQ-клиент | — | TC-7 |
+| 5. Consumer с manual ack / reconnect | — | TC-7, TC-8 |
+| 6. Sync-канал не блокирует ответ | `TaskServiceTests` | TC-8 |
+| 7. Отказ delivery не влияет на операцию | `TaskServiceTests` | TC-7, TC-8 |
+| 8. EF-миграции | — | TC-1 (старт с чистой БД) |
+| 9. Healthchecks | — | все TC |
+| 10. Observability | — | логи контейнеров |
+
+Пункты, отмеченные «—» в колонке unit-тестов, невозможно проверить без реальной
+PostgreSQL/RabbitMQ (требуется Testcontainers): там проверяется фактическое поведение
+`FOR UPDATE SKIP LOCKED` под конкуренцией, publisher confirms и manual ack. Сейчас они
+подтверждены живым прогоном TC-7 и TC-8.
+
 ## Локальный запуск без Docker
 
 1. Поднять PostgreSQL и RabbitMQ любым удобным способом (или `docker compose up -d postgres rabbitmq`).
 2. `dotnet run --project TaskEventsListener`
 3. `dotnet run --project TaskManagement.Api` (миграции применятся автоматически)
-4. Открыть http://localhost:8080/swagger
 
-Тесты: `dotnet test`.
+Все тест-кейсы ниже можно выполнять на запущенных сервисах. Тесты: `dotnet test`.

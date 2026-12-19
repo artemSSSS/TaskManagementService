@@ -1,4 +1,3 @@
-using System.Reflection;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Http.Resilience;
@@ -37,13 +36,6 @@ builder.Services.AddHttpClient<ISyncEventClient, SyncEventClient>((sp, client) =
 
 // --- Web ---
 builder.Services.AddControllers();
-builder.Services.AddEndpointsApiExplorer();
-builder.Services.AddSwaggerGen(c =>
-{
-    var xmlFile = $"{Assembly.GetExecutingAssembly().GetName().Name}.xml";
-    var xmlPath = Path.Combine(AppContext.BaseDirectory, xmlFile);
-    if (File.Exists(xmlPath)) c.IncludeXmlComments(xmlPath);
-});
 
 // --- Observability ---
 builder.Services.AddOpenTelemetry()
@@ -101,13 +93,18 @@ app.UseExceptionHandler(errorApp =>
     });
 });
 
-if (app.Environment.IsDevelopment())
-{
-    app.UseSwagger();
-    app.UseSwaggerUI();
-}
-
 app.MapControllers();
 app.MapHealthChecks("/health");
+
+// Graceful shutdown: даём фоновым best-effort sync-уведомлениям завершиться,
+// чтобы не обрывать отправку на середине.
+var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
+lifetime.ApplicationStopping.Register(() =>
+{
+    using var scope = app.Services.CreateScope();
+    var taskService = scope.ServiceProvider.GetRequiredService<ITaskService>();
+    taskService.WaitForPendingNotificationsAsync(
+        lifetime.ApplicationStopping).GetAwaiter().GetResult();
+});
 
 app.Run();

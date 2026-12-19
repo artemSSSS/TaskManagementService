@@ -79,6 +79,7 @@ public sealed class TaskServiceTests
         var service = CreateService(repository, publisher, syncClient);
 
         var task = await service.CreateAsync("Title", "Description", CancellationToken.None);
+        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.Equal("Title", task.Title);
         Assert.Equal(UserTaskStatus.New, task.Status);
@@ -106,6 +107,7 @@ public sealed class TaskServiceTests
 
         var updated = await service.UpdateAsync(
             task.Id, "New title", null, UserTaskStatus.InProgress, CancellationToken.None);
+        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.NotNull(updated);
         Assert.Equal("New title", updated!.Title);
@@ -138,6 +140,7 @@ public sealed class TaskServiceTests
         syncClient.Events.Clear();
 
         var deleted = await service.DeleteAsync(task.Id, CancellationToken.None);
+        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.True(deleted);
         Assert.Empty(repository.Items);
@@ -186,6 +189,56 @@ public sealed class TaskServiceTests
         Assert.Single(repository.Outbox);
     }
 
+    [Fact]
+    public async Task SlowListener_DoesNotDelayTheOperation()
+    {
+        // медленный/недоступный слушатель не должен задерживать ответ пользователю:
+        // синхронное уведомление уходит в фон
+        var repository = new FakeRepository();
+        var publisher = new FakePublisher();
+        var syncClient = new SlowSyncClient(TimeSpan.FromSeconds(5));
+        var service = CreateService(repository, publisher, syncClient);
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await service.CreateAsync("Title", null, CancellationToken.None);
+        sw.Stop();
+
+        Assert.True(sw.ElapsedMilliseconds < 1000,
+            $"Операция заняла {sw.ElapsedMilliseconds} мс — ожидание медленного слушателя блокирует запрос");
+
+        // дождаемся завершения фонового уведомления
+        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
+        Assert.Single(syncClient.Events);
+    }
+
+    [Fact]
+    public async Task SyncFailure_IsLoggedAsNonCritical_AndDoesNotAffectOutbox()
+    {
+        var repository = new FakeRepository();
+        var publisher = new FakePublisher();
+        var syncClient = new FailingSyncClient();
+        var service = CreateService(repository, publisher, syncClient);
+
+        var task = await service.CreateAsync("Title", null, CancellationToken.None);
+        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
+
+        // бизнес-операция успешна, событие в RabbitMQ, outbox закрыт
+        Assert.Single(repository.Items);
+        Assert.Single(publisher.Events);
+        Assert.NotNull(repository.Outbox[0].DeliveredAt);
+    }
+
+    [Fact]
+    public async Task WaitForPendingNotifications_ReturnsImmediately_WhenNothingPending()
+    {
+        var service = CreateService(new FakeRepository(), new FakePublisher(), new FakeSyncClient());
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
+
+        Assert.True(sw.ElapsedMilliseconds < 100);
+    }
+
     private sealed class FailingPublisher : ITaskEventPublisher
     {
         public Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
@@ -196,5 +249,20 @@ public sealed class TaskServiceTests
     {
         public Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
             throw new HttpRequestException("Listener unavailable");
+    }
+
+    /// <summary>Слушатель, отвечающий медленно (имитация перегрузки/таймаута).</summary>
+    private sealed class SlowSyncClient : ISyncEventClient
+    {
+        private readonly TimeSpan _delay;
+        public List<TaskChangedEvent> Events { get; } = new();
+
+        public SlowSyncClient(TimeSpan delay) => _delay = delay;
+
+        public async Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default)
+        {
+            await Task.Delay(_delay, ct);
+            Events.Add(evt);
+        }
     }
 }

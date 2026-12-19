@@ -73,6 +73,12 @@ public interface ITaskService
     /// <summary>Частично обновляет задачу; null — поле не меняется.</summary>
     Task<TaskItem?> UpdateAsync(Guid id, string? title, string? description, UserTaskStatus? status, CancellationToken ct);
 
-    /// <summary>Удаляет задачу; false — задача не найдена.</summary>
+        /// <summary>Удаляет задачу; false — задача не найдена.</summary>
     Task<bool> DeleteAsync(Guid id, CancellationToken ct);
+
+    /// <summary>
+    /// Ожидает завершения фоновых best-effort sync-уведомлений.
+    /// Используется при graceful shutdown, чтобы не обрывать отправку на середине.
+    /// </summary>
+    Task WaitForPendingNotificationsAsync(CancellationToken ct);
 }

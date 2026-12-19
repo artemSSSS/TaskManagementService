@@ -17,6 +17,18 @@ public sealed class TaskService : ITaskService
     private readonly ISyncEventClient _syncClient;
     private readonly ILogger<TaskService> _logger;
 
+        /// <summary>Число фоновых sync-уведомлений, ещё не завершённых.</summary>
+    private int _pendingNotifications;
+
+    /// <summary>Ожидает завершения всех фоновых sync-уведомлений (для graceful shutdown).</summary>
+    public async Task WaitForPendingNotificationsAsync(CancellationToken ct)
+    {
+        while (Volatile.Read(ref _pendingNotifications) > 0 && !ct.IsCancellationRequested)
+        {
+            await Task.Delay(50, ct);
+        }
+    }
+
     public TaskService(
         ITaskRepository repository,
         ITaskEventPublisher publisher,
@@ -127,14 +139,33 @@ public sealed class TaskService : ITaskService
             await _repository.SaveChangesAsync(ct);
         }
 
-        try
-        {
-            await _syncClient.NotifyAsync(evt, ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex,
-                "Sync listener call failed for task {TaskId}", task.Id);
-        }
+                // Синхронное уведомление — best-effort канал поверх гарантированной доставки
+                // через RabbitMQ. Не ждём его завершения: иначе недоступный слушатель
+                // задержит HTTP-ответ пользователя на время всех retry (до таймаута HttpClient).
+                Interlocked.Increment(ref _pendingNotifications);
+                _ = NotifyListenerInBackgroundAsync(evt, task.Id);
+    }
+
+    /// <summary>
+    /// Отправляет событие слушателю вне запроса пользователя.
+    /// Ошибка логируется и не влияет ни на что: гарантия доставки
+    /// обеспечивается RabbitMQ и outbox.
+    /// </summary>
+    private async Task NotifyListenerInBackgroundAsync(TaskChangedEvent evt, Guid taskId)
+    {
+                try
+                {
+                    await _syncClient.NotifyAsync(evt, CancellationToken.None);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex,
+                        "Sync listener notification failed for task {TaskId}; " +
+                        "delivery is guaranteed via RabbitMQ, so this is non-critical", taskId);
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _pendingNotifications);
+                }
     }
 }
