@@ -35,3 +35,40 @@ jobs:
         with:
           name: test-results
           path: "**/TestResults/*.trx"
+
+  integration-tests:
+    name: Integration tests (xunit + docker compose)
+    runs-on: ubuntu-latest
+    needs: unit-tests
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore TaskManagement.sln
+
+      - name: Build
+        run: dotnet build TaskManagement.Tests.Integration/TaskManagement.Tests.Integration.csproj --no-restore
+
+      # The stack (postgres + rabbitmq + listener + api) is managed by the test
+      # fixture itself via docker compose; docker is preinstalled on the runner.
+      - name: Run integration tests
+        run: dotnet test TaskManagement.Tests.Integration/TaskManagement.Tests.Integration.csproj --no-build --verbosity normal --logger "trx;LogFileName=integration.trx"
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color || true
+        continue-on-error: true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-results
+          path: "**/TestResults/*.trx"

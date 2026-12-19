@@ -75,6 +75,7 @@ once through RabbitMQ (see the "Reliability" section below).
 
 For the complete set of end-to-end verification scenarios (validation, failure of RabbitMQ,
 listener degradation, guaranteed delivery) see [TEST_CASES.md](TEST_CASES.md).
+All cases are also automated in `TaskManagement.Tests.Integration` (see "Integration tests" below).
 
 ---
 
@@ -102,8 +103,24 @@ Run a single test group:
 | `EventStoreTests` | 1000-event limit with eviction of old ones, chronological order, working from 4 threads | 4 |
 | `ContractValidationTests` | `[Required]`/`[StringLength]` present on contracts, nullable status for partial update, `TaskResponse` mapping | 8 |
 
-For the full live end-to-end test suite (reliability scenarios with a dead broker,
-degraded listener, etc.) see [TEST_CASES.md](TEST_CASES.md).
+## Integration tests (automated end-to-end)
+
+`TaskManagement.Tests.Integration` contains real xUnit integration tests covering
+all test cases from TEST_CASES.md (TC-1..TC-8). A shared fixture builds and starts the
+whole stack via docker compose (PostgreSQL + RabbitMQ + listener + API), waits for
+healthchecks, runs the tests against the live services and tears everything down
+afterwards. The reliability tests actually kill the RabbitMQ broker and the listener
+container mid-run and verify recovery.
+
+Run it locally (requires Docker):
+
+    dotnet test TaskManagement.Tests.Integration
+
+The suite runs as the `integration-tests` job in CI (`.github/workflows/ci.yml`)
+after the unit tests pass on every push and pull request.
+
+TEST_CASES.md still documents the same scenarios as manual curl/PowerShell commands
+for interactive exploration.
 
 ### Cleanup
 
@@ -119,6 +136,7 @@ degraded listener, etc.) see [TEST_CASES.md](TEST_CASES.md).
 - **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry.
 - **TaskEventsListener** — a separate service: REST endpoint for synchronous notifications + RabbitMQ consumer (manual ack, auto-reconnect), bounded in-memory EventStore (max 1000 events).
 - **TaskManagement.Tests** — 31 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API contracts (validation attributes and DTO mapping).
+- **TaskManagement.Tests.Integration** — 8 end-to-end tests (TC-1..TC-8) running against a real docker compose stack managed by a shared xUnit fixture; includes failure-injection tests that stop RabbitMQ / the listener and verify recovery.
 
 ## Reliability (production-grade decisions)
 
@@ -146,7 +164,7 @@ degraded listener, etc.) see [TEST_CASES.md](TEST_CASES.md).
 
 ### How this is verified
 
-| Item | Unit tests | Live run (docker) |
+| Item | Unit tests | Integration tests (TaskManagement.Tests.Integration) |
 |---|---|---|
 | 1. Transactional outbox | `TaskServiceTests` | TC-7 |
 | 2. Guaranteed delivery (at-least-once) | `OutboxDispatcherTests` | TC-7, TC-8 |
@@ -162,7 +180,8 @@ degraded listener, etc.) see [TEST_CASES.md](TEST_CASES.md).
 Items marked "—" in the unit-test column cannot be verified without a real
 PostgreSQL/RabbitMQ (would require Testcontainers): there, the actual behavior of
 `FOR UPDATE SKIP LOCKED` under contention, publisher confirms and manual ack is verified.
-For now they are confirmed by the live runs TC-7 and TC-8 (see TEST_CASES.md).
+They are confirmed by the integration tests Tc7 and Tc8, which run against real
+docker compose services both locally and in CI.
 
 ## Run locally without Docker
 
