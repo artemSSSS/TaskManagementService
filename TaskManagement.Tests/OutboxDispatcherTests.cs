@@ -5,7 +5,7 @@ using TaskManagement.Domain;
 
 namespace TaskManagement.Tests;
 
-/// <summary>In-memory заглушка репозитория outbox.</summary>
+/// <summary>In-memory stub of the outbox repository.</summary>
 public sealed class FakeOutboxRepository : IOutboxRepository
 {
     public List<OutboxMessage> Messages { get; } = new();
@@ -24,7 +24,7 @@ public sealed class FakeOutboxRepository : IOutboxRepository
 
         foreach (var message in batchList)
         {
-            message.DeliveredAt = DateTime.UtcNow; // имитация "помечено в обработке"
+            message.DeliveredAt = DateTime.UtcNow; // simulate "marked as in-flight"
         }
 
         return Task.FromResult<IReadOnlyList<OutboxMessage>>(batchList);
@@ -45,7 +45,7 @@ public sealed class FakeOutboxRepository : IOutboxRepository
     }
 }
 
-/// <summary>Publisher, управляемый тестом: success/failure настраивается.</summary>
+/// <summary>Test-controlled publisher: success/failure is configurable.</summary>
 public sealed class ConfigurablePublisher : ITaskEventPublisher
 {
     public List<TaskChangedEvent> Published { get; } = new();
@@ -74,9 +74,9 @@ public sealed class OutboxDispatcherTests
             NullLogger<OutboxDispatcher>.Instance);
 
         return (dispatcher, repo, publisher);
-}
+    }
 
-    /// <summary>Запускает один цикл DispatchOnceAsync через反射 (приватный метод).</summary>
+    /// <summary>Runs a single DispatchOnceAsync cycle via reflection (private method).</summary>
     private static Task RunOneCycleAsync(OutboxDispatcher dispatcher, CancellationToken ct)
     {
         var method = typeof(OutboxDispatcher).GetMethod(
@@ -105,7 +105,7 @@ public sealed class OutboxDispatcherTests
 
         Assert.Single(publisher.Published);
         Assert.Equal("Created", publisher.Published[0].EventType);
-        // сообщение помечено как доставленное (DeliveredAt != null)
+        // the message is marked as delivered (DeliveredAt != null)
         Assert.NotNull(repo.Messages[0].DeliveredAt);
     }
 
@@ -129,7 +129,7 @@ public sealed class OutboxDispatcherTests
         await RunOneCycleAsync(dispatcher, CancellationToken.None);
 
         Assert.Empty(publisher.Published);
-        // сообщение возвращено в очередь для ретрая
+        // the message is returned to the queue for retry
         Assert.Contains(msgId, repo.UndeliveredMarkedCount);
         Assert.Null(repo.Messages[0].DeliveredAt);
     }
@@ -141,7 +141,7 @@ public sealed class OutboxDispatcherTests
         var publisher = new ConfigurablePublisher();
         var (dispatcher, _, _) = CreateDispatcher(repo, publisher);
 
-        // битый payload — не может десериализоваться
+        // broken payload — cannot be deserialized
         repo.Messages.Add(new OutboxMessage
         {
             Id = Guid.NewGuid(),
@@ -161,7 +161,7 @@ public sealed class OutboxDispatcherTests
 
         await RunOneCycleAsync(dispatcher, CancellationToken.None);
 
-        // валидное сообщение обработано, битое пропущено без блокировки
+        // the valid message is processed, the broken one is skipped without blocking
         Assert.Single(publisher.Published);
         Assert.Equal("Deleted", publisher.Published[0].EventType);
     }

@@ -1,39 +1,39 @@
 ﻿namespace TaskManagement.Domain;
 
-/// <summary>Статусы жизненного цикла задачи.</summary>
+/// <summary>Task lifecycle statuses.</summary>
 public enum UserTaskStatus
 {
-    /// <summary>Новая задача.</summary>
+    /// <summary>A new task.</summary>
     New = 0,
-    /// <summary>Задача в работе.</summary>
+    /// <summary>A task in progress.</summary>
     InProgress = 1,
-    /// <summary>Задача выполнена.</summary>
+    /// <summary>A completed task.</summary>
     Done = 2
 }
 
-/// <summary>Задача пользователя.</summary>
+/// <summary>A user task.</summary>
 public sealed class TaskItem
 {
-    /// <summary>Уникальный идентификатор задачи.</summary>
+    /// <summary>Unique task identifier.</summary>
     public Guid Id { get; set; }
 
-    /// <summary>Название задачи.</summary>
+    /// <summary>Task title.</summary>
     public string Title { get; set; } = string.Empty;
 
-    /// <summary>Описание задачи.</summary>
+    /// <summary>Task description.</summary>
     public string? Description { get; set; }
 
-    /// <summary>Текущий статус задачи.</summary>
+    /// <summary>Current task status.</summary>
     public UserTaskStatus Status { get; set; } = UserTaskStatus.New;
 
-    /// <summary>Дата и время создания (UTC).</summary>
+    /// <summary>Creation timestamp (UTC).</summary>
     public DateTime CreatedAt { get; set; }
 
-    /// <summary>Дата и время последнего изменения (UTC).</summary>
+    /// <summary>Last update timestamp (UTC).</summary>
     public DateTime UpdatedAt { get; set; }
 }
 
-/// <summary>Событие изменения задачи для публикации подписчикам.</summary>
+/// <summary>Task change event published to subscribers.</summary>
 public sealed record TaskChangedEvent(
     Guid TaskId,
     string EventType,

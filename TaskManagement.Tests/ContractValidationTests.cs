@@ -1,18 +1,18 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations;
 using System.Reflection;
 using TaskManagement.Api.Contracts;
 
 namespace TaskManagement.Tests;
 
 /// <summary>
-/// РўРµСЃС‚С‹ РєРѕРЅС‚СЂР°РєС‚РѕРІ API: С„РёРєСЃРёСЂСѓСЋС‚, С‡С‚Рѕ РІР°Р»РёРґР°С†РёРѕРЅРЅС‹Рµ Р°С‚СЂРёР±СѓС‚С‹ РґРµР№СЃС‚РІРёС‚РµР»СЊРЅРѕ
-/// РїСЂРёСЃСѓС‚СЃС‚РІСѓСЋС‚ РЅР° РїР°СЂР°РјРµС‚СЂР°С… РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂР°. Р­С‚Рѕ РєСЂРёС‚РёС‡РЅРѕ, РїРѕС‚РѕРјСѓ С‡С‚Рѕ ASP.NET Core
-/// РІР°Р»РёРґРёСЂСѓРµС‚ РјРѕРґРµР»СЊ РїРѕ Р°С‚СЂРёР±СѓС‚Р°Рј РЅР° РїР°СЂР°РјРµС‚СЂР°С… primary/positional-РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂР°,
-/// Р° РЅРµ РЅР° СЃРІРѕР№СЃС‚РІР°С… (СЃРІРѕР№СЃС‚РІР° record РёС… РЅРµ РЅР°СЃР»РµРґСѓСЋС‚).
+/// Tests for the API contracts: they verify that the validation attributes
+/// are actually present on the constructor parameters. This is critical because
+/// ASP.NET Core validates models by attributes on primary/positional-constructor
+/// parameters, not on properties (record properties do not inherit them).
 /// </summary>
 public sealed class ContractValidationTests
 {
-    /// <summary>Р’РѕР·РІСЂР°С‰Р°РµС‚ Р°С‚СЂРёР±СѓС‚С‹, РѕР±СЉСЏРІР»РµРЅРЅС‹Рµ РЅР° РїР°СЂР°РјРµС‚СЂРµ РєРѕРЅСЃС‚СЂСѓРєС‚РѕСЂР° СЃРІРѕР№СЃС‚РІР°.</summary>
+    /// <summary>Returns the attributes declared on a constructor parameter of the record's property.</summary>
     private static Attribute[] GetCtorParamAttributes(Type type, string propertyName)
     {
         var ctor = type.GetConstructors().Single(c =>
@@ -57,7 +57,7 @@ public sealed class ContractValidationTests
         Assert.NotNull(length);
         Assert.Equal(2000, length!.MaximumLength);
 
-        // Description РѕРїС†РёРѕРЅР°Р»РµРЅ
+        // Description is optional
         Assert.Null(required);
     }
 
@@ -81,7 +81,7 @@ public sealed class ContractValidationTests
         Assert.NotNull(length);
         Assert.Equal(2000, length!.MaximumLength);
 
-        // С‡Р°СЃС‚РёС‡РЅРѕРµ РѕР±РЅРѕРІР»РµРЅРёРµ: РЅРё РѕРґРЅРѕ РїРѕР»Рµ РЅРµ РѕР±СЏР·Р°С‚РµР»СЊРµРЅРѕ
+        // Partial update: no single field is mandatory
         Assert.Null(required);
     }
 
@@ -92,7 +92,7 @@ public sealed class ContractValidationTests
         var ctorParam = typeof(UpdateTaskRequest).GetConstructors().Single()
             .GetParameters().Single(p => p.Name == nameof(UpdateTaskRequest.Status));
 
-        // Status РґРѕР»Р¶РµРЅ Р±С‹С‚СЊ nullable, С‡С‚РѕР±С‹ null РѕР·РЅР°С‡Р°Р» "РЅРµ РјРµРЅСЏС‚СЊ"
+        // Status must be nullable so that null means "do not change"
         Assert.True(Nullable.GetUnderlyingType(property.PropertyType) == typeof(Domain.UserTaskStatus));
         Assert.True(ctorParam.ParameterType == typeof(Domain.UserTaskStatus?));
     }

@@ -1,14 +1,14 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using Microsoft.Extensions.Logging;
 using TaskManagement.Domain;
 
 namespace TaskManagement.Application;
 
 /// <summary>
-/// Бизнес-логика управления задачами.
-/// Изменения задач и события об них фиксируются в БД атомарно (outbox),
-/// а Best-effort-уведомления (RabbitMQ, синхронный слушатель) выполняются
-/// после коммита и не влияют на успешность операции.
+/// Task management business logic.
+/// Task changes and their events are recorded in the database atomically (outbox),
+/// while best-effort notifications (RabbitMQ, synchronous listener) run
+/// after the commit and do not affect the success of the operation.
 /// </summary>
 public sealed class TaskService : ITaskService
 {
@@ -17,10 +17,10 @@ public sealed class TaskService : ITaskService
     private readonly ISyncEventClient _syncClient;
     private readonly ILogger<TaskService> _logger;
 
-        /// <summary>Число фоновых sync-уведомлений, ещё не завершённых.</summary>
+    /// <summary>Number of background sync notifications not yet completed.</summary>
     private int _pendingNotifications;
 
-    /// <summary>Ожидает завершения всех фоновых sync-уведомлений (для graceful shutdown).</summary>
+    /// <summary>Waits for all background sync notifications to complete (for graceful shutdown).</summary>
     public async Task WaitForPendingNotificationsAsync(CancellationToken ct)
     {
         while (Volatile.Read(ref _pendingNotifications) > 0 && !ct.IsCancellationRequested)
@@ -97,11 +97,11 @@ public sealed class TaskService : ITaskService
     }
 
     /// <summary>
-    /// Сохраняет изменения задачи и событие в outbox одной транзакцией,
-    /// затем выполняет best-effort доставку событий подписчикам.
-    /// Недоставленные события повторно отправляет <see cref="OutboxDispatcher"/>.
+    /// Saves the task change and the outbox event in a single transaction,
+    /// then performs best-effort event delivery to subscribers.
+    /// Undelivered events are re-sent by <see cref="OutboxDispatcher"/>.
     /// </summary>
-        private async Task CommitWithEventAsync(TaskItem task, string eventType, CancellationToken ct)
+    private async Task CommitWithEventAsync(TaskItem task, string eventType, CancellationToken ct)
     {
         var evt = new TaskChangedEvent(
             task.Id,
@@ -120,8 +120,9 @@ public sealed class TaskService : ITaskService
 
         _repository.AddOutboxMessage(outboxMessage);
 
-                // Сначала помечаем outbox как доставленный и сохраняем всё одной транзакцией:
-        // диспетчер увидит сообщение только при сбое быстрой публикации.
+        // Mark the outbox message as delivered and save everything in one
+        // transaction first: the dispatcher will only see the message if the
+        // fast publish fails.
         outboxMessage.DeliveredAt = DateTime.UtcNow;
         await _repository.SaveChangesAsync(ct);
 
@@ -134,38 +135,39 @@ public sealed class TaskService : ITaskService
             _logger.LogError(ex,
                 "RabbitMQ publish failed for task {TaskId}; event will be retried via outbox", task.Id);
 
-            // Возвращаем сообщение в очередь на повторную доставку диспетчером
+            // Return the message to the queue for redelivery by the dispatcher
             outboxMessage.DeliveredAt = null;
             await _repository.SaveChangesAsync(ct);
         }
 
-                // Синхронное уведомление — best-effort канал поверх гарантированной доставки
-                // через RabbitMQ. Не ждём его завершения: иначе недоступный слушатель
-                // задержит HTTP-ответ пользователя на время всех retry (до таймаута HttpClient).
-                Interlocked.Increment(ref _pendingNotifications);
-                _ = NotifyListenerInBackgroundAsync(evt, task.Id);
+        // The sync notification is a best-effort channel on top of the guaranteed
+        // RabbitMQ delivery. We don't wait for it: otherwise an unavailable
+        // listener would delay the user's HTTP response through all retries
+        // (up to the HttpClient timeout).
+        Interlocked.Increment(ref _pendingNotifications);
+        _ = NotifyListenerInBackgroundAsync(evt, task.Id);
     }
 
     /// <summary>
-    /// Отправляет событие слушателю вне запроса пользователя.
-    /// Ошибка логируется и не влияет ни на что: гарантия доставки
-    /// обеспечивается RabbitMQ и outbox.
+    /// Sends the event to the listener outside the user request.
+    /// Errors are logged and affect nothing: delivery is guaranteed
+    /// via RabbitMQ and the outbox.
     /// </summary>
     private async Task NotifyListenerInBackgroundAsync(TaskChangedEvent evt, Guid taskId)
     {
-                try
-                {
-                    await _syncClient.NotifyAsync(evt, CancellationToken.None);
-                }
-                catch (Exception ex)
-                {
-                    _logger.LogWarning(ex,
-                        "Sync listener notification failed for task {TaskId}; " +
-                        "delivery is guaranteed via RabbitMQ, so this is non-critical", taskId);
-                }
-                finally
-                {
-                    Interlocked.Decrement(ref _pendingNotifications);
-                }
+        try
+        {
+            await _syncClient.NotifyAsync(evt, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex,
+                "Sync listener notification failed for task {TaskId}; " +
+                "delivery is guaranteed via RabbitMQ, so this is non-critical", taskId);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pendingNotifications);
+        }
     }
 }

@@ -1,9 +1,9 @@
-﻿using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations;
 using TaskManagement.Domain;
 
 namespace TaskManagement.Api.Contracts;
 
-/// <summary>Запрос на создание задачи.</summary>
+/// <summary>Request to create a task.</summary>
 public sealed record CreateTaskRequest(
     [Required(ErrorMessage = "Title is required")]
     [StringLength(200, MinimumLength = 1, ErrorMessage = "Title must be between 1 and 200 characters")]
@@ -12,7 +12,7 @@ public sealed record CreateTaskRequest(
     [StringLength(2000, ErrorMessage = "Description must not exceed 2000 characters")]
     string? Description);
 
-/// <summary>Запрос на частичное обновление задачи.</summary>
+/// <summary>Request for a partial task update.</summary>
 public sealed record UpdateTaskRequest(
     [StringLength(200, MinimumLength = 1, ErrorMessage = "Title must be between 1 and 200 characters")]
     string? Title,
@@ -22,7 +22,7 @@ public sealed record UpdateTaskRequest(
 
     UserTaskStatus? Status);
 
-/// <summary>Ответ с данными задачи.</summary>
+/// <summary>Task data response.</summary>
 public sealed record TaskResponse(
     Guid Id,
     string Title,
@@ -31,7 +31,7 @@ public sealed record TaskResponse(
     DateTime CreatedAt,
     DateTime UpdatedAt)
 {
-    /// <summary>Преобразует доменную сущность в DTO ответа.</summary>
+    /// <summary>Maps the domain entity to the response DTO.</summary>
     public static TaskResponse From(TaskItem task) =>
         new(task.Id, task.Title, task.Description, task.Status, task.CreatedAt, task.UpdatedAt);
 }

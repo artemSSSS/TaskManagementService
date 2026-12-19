@@ -4,7 +4,7 @@ using TaskManagement.Domain;
 
 namespace TaskManagement.Infrastructure;
 
-/// <summary>Реализация репозитория задач поверх EF Core.</summary>
+/// <summary>EF Core implementation of the task repository.</summary>
 public sealed class EfTaskRepository : ITaskRepository
 {
     private readonly AppDbContext _db;
@@ -37,9 +37,9 @@ public sealed class EfTaskRepository : ITaskRepository
 }
 
 /// <summary>
-/// Репозиторий outbox для фонового диспетчера. Выборка выполняется через сырой SQL
-/// с FOR UPDATE SKIP LOCKED (PostgreSQL): заблокированные сообщения не выдаются
-/// параллельно, поэтому диспетчер никогда не продублирует быструю публикацию TaskService.
+/// Outbox repository for the background dispatcher. Dequeuing uses raw SQL
+/// with FOR UPDATE SKIP LOCKED (PostgreSQL): locked messages are never dequeued
+/// in parallel, so the dispatcher never duplicates TaskService's fast publish.
 /// </summary>
 public sealed class EfOutboxRepository : IOutboxRepository
 {
@@ -49,7 +49,7 @@ public sealed class EfOutboxRepository : IOutboxRepository
 
     public async Task<IReadOnlyList<OutboxMessage>> DequeueUndeliveredAsync(int batch, CancellationToken ct)
     {
-        // Атомарно помечаем выборку в обработке и забираем её одним SQL-запросом.
+        // Atomically mark the selection as in-flight and fetch it in a single SQL statement.
         var rows = await _db.OutboxMessages
             .FromSqlInterpolated($"""
                 UPDATE "OutboxMessages"

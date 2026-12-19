@@ -4,15 +4,15 @@ using TaskManagement.Domain;
 
 namespace TaskManagement.Infrastructure;
 
-/// <summary>Контекст БД приложения (PostgreSQL).</summary>
+/// <summary>Application database context (PostgreSQL).</summary>
 public sealed class AppDbContext : DbContext
 {
     public AppDbContext(DbContextOptions<AppDbContext> options) : base(options) { }
 
-    /// <summary>Задачи пользователей.</summary>
+    /// <summary>User tasks.</summary>
     public DbSet<TaskItem> Tasks => Set<TaskItem>();
 
-    /// <summary>Недоставленные события (transactional outbox).</summary>
+    /// <summary>Undelivered events (transactional outbox).</summary>
     public DbSet<OutboxMessage> OutboxMessages => Set<OutboxMessage>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)

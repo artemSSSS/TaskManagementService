@@ -1,84 +1,84 @@
-﻿using TaskManagement.Domain;
+using TaskManagement.Domain;
 
 namespace TaskManagement.Application;
 
-/// <summary>Репозиторий задач.</summary>
+/// <summary>Task repository.</summary>
 public interface ITaskRepository
 {
-    /// <summary>Находит задачу по идентификатору или null.</summary>
+    /// <summary>Finds a task by identifier, or null.</summary>
     Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct);
 
-    /// <summary>Возвращает все задачи.</summary>
+    /// <summary>Returns all tasks.</summary>
     Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct);
 
-    /// <summary>Добавляет новую задачу.</summary>
+    /// <summary>Adds a new task.</summary>
     Task AddAsync(TaskItem task, CancellationToken ct);
 
-    /// <summary>Помечает задачу на удаление.</summary>
+    /// <summary>Marks a task for deletion.</summary>
     void Delete(TaskItem task);
 
-        /// <summary>Добавляет событие в outbox в рамках текущей транзакции.</summary>
+    /// <summary>Adds an event to the outbox within the current transaction.</summary>
     void AddOutboxMessage(OutboxMessage message);
 
-    /// <summary>Помечает specified outbox-сообщения доставленными.</summary>
+    /// <summary>Marks the specified outbox messages as delivered.</summary>
     void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages);
 
-    /// <summary>Сохраняет изменения в БД.</summary>
+    /// <summary>Saves changes to the database.</summary>
     Task SaveChangesAsync(CancellationToken ct);
 }
 
 /// <summary>
-/// Репозиторий outbox-сообщений для фонового диспетчера.
-/// Выдача сообщений атомарно блокирует их от параллельной выдачи
-/// (SKIP LOCKED), поэтому диспетчер не дублирует быструю публикацию TaskService.
+/// Outbox repository for the background dispatcher.
+/// Dequeuing messages atomically blocks them from parallel dequeue
+/// (SKIP LOCKED), so the dispatcher never duplicates TaskService's fast publish.
 /// </summary>
 public interface IOutboxRepository
 {
-        /// <summary>
-    /// Атомарно забирает партию недоставленных сообщений в обработку
-    /// (SKIP LOCKED) и сохраняет Changes.
+    /// <summary>
+    /// Atomically dequeues a batch of undelivered messages for processing
+    /// (SKIP LOCKED) and saves Changes.
     /// </summary>
     Task<IReadOnlyList<OutboxMessage>> DequeueUndeliveredAsync(int batch, CancellationToken ct);
 
-    /// <summary>Возвращает сообщения в очередь на повторную доставку (DeliveredAt = null).</summary>
+    /// <summary>Returns messages to the queue for redelivery (DeliveredAt = null).</summary>
     Task MarkUndeliveredAsync(IEnumerable<Guid> ids, CancellationToken ct);
 }
 
-/// <summary>Публикатор событий изменений задач в очередь сообщений.</summary>
+/// <summary>Publisher of task change events to the message queue.</summary>
 public interface ITaskEventPublisher
 {
-    /// <summary>Публикует событие. Бросает исключение при недоставке брокеру.</summary>
+    /// <summary>Publishes an event. Throws when delivery to the broker fails.</summary>
     Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default);
 }
 
-/// <summary>Синхронный HTTP-клиент для уведомления сервиса-слушателя.</summary>
+/// <summary>Synchronous HTTP client for notifying the listener service.</summary>
 public interface ISyncEventClient
 {
-    /// <summary>Отправляет событие слушателю. Бросает исключение при сбое.</summary>
+    /// <summary>Sends an event to the listener. Throws on failure.</summary>
     Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default);
 }
 
-/// <summary>Бизнес-логика управления задачами.</summary>
+/// <summary>Task management business logic.</summary>
 public interface ITaskService
 {
-    /// <summary>Возвращает все задачи.</summary>
+    /// <summary>Returns all tasks.</summary>
     Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct);
 
-    /// <summary>Возвращает задачу по идентификатору или null.</summary>
+    /// <summary>Returns a task by identifier, or null.</summary>
     Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct);
 
-    /// <summary>Создаёт задачу со статусом New.</summary>
+    /// <summary>Creates a task with status New.</summary>
     Task<TaskItem> CreateAsync(string title, string? description, CancellationToken ct);
 
-    /// <summary>Частично обновляет задачу; null — поле не меняется.</summary>
+    /// <summary>Partially updates a task; null means the field is not changed.</summary>
     Task<TaskItem?> UpdateAsync(Guid id, string? title, string? description, UserTaskStatus? status, CancellationToken ct);
 
-        /// <summary>Удаляет задачу; false — задача не найдена.</summary>
+    /// <summary>Deletes a task; false means the task was not found.</summary>
     Task<bool> DeleteAsync(Guid id, CancellationToken ct);
 
     /// <summary>
-    /// Ожидает завершения фоновых best-effort sync-уведомлений.
-    /// Используется при graceful shutdown, чтобы не обрывать отправку на середине.
+    /// Waits for background best-effort sync notifications to complete.
+    /// Used during graceful shutdown so that sending is not cut off midway.
     /// </summary>
     Task WaitForPendingNotificationsAsync(CancellationToken ct);
 }

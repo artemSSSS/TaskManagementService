@@ -1,23 +1,23 @@
 namespace TaskManagement.Domain;
 
 /// <summary>
-/// Сообщение в outbox-таблице: событие, которое должно быть гарантированно
-/// доставлено подписчикам. Заполняется в одной транзакции с изменением задачи.
+/// A message in the outbox table: an event that must be guaranteed
+/// delivery to subscribers. Written in the same transaction as the task change.
 /// </summary>
 public sealed class OutboxMessage
 {
-    /// <summary>Уникальный идентификатор сообщения.</summary>
+    /// <summary>Unique message identifier.</summary>
     public Guid Id { get; set; }
 
-    /// <summary>JSON-сериализованное тело события.</summary>
+    /// <summary>JSON-serialized event payload.</summary>
     public string Payload { get; set; } = string.Empty;
 
-    /// <summary>Тип события (Created / Updated / Deleted).</summary>
+    /// <summary>Event type (Created / Updated / Deleted).</summary>
     public string EventType { get; set; } = string.Empty;
 
-    /// <summary>Дата и время постановки в очередь (UTC).</summary>
+    /// <summary>Enqueue timestamp (UTC).</summary>
     public DateTime CreatedAt { get; set; }
 
-    /// <summary>Дата и время успешной доставки (UTC), null — ещё не доставлено.</summary>
+    /// <summary>Successful delivery timestamp (UTC); null — not delivered yet.</summary>
     public DateTime? DeliveredAt { get; set; }
 }

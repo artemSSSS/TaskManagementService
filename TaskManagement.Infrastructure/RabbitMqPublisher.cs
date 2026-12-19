@@ -9,8 +9,8 @@ using TaskManagement.Domain;
 namespace TaskManagement.Infrastructure;
 
 /// <summary>
-/// Надёжный publisher событий в RabbitMQ:
-/// ленивое переподключение после обрыва, publisher confirms, асинхронный API.
+/// Reliable RabbitMQ event publisher:
+/// lazy reconnect after a disconnect, publisher confirms, async API.
 /// </summary>
 public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
 {
@@ -36,7 +36,7 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
         };
     }
 
-        /// <summary>Публикует событие с подтверждением доставки брокером (publisher confirms).</summary>
+        /// <summary>Publishes an event with broker delivery confirmation (publisher confirms).</summary>
     public async Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default)
     {
         await _publishLock.WaitAsync(ct);
@@ -55,7 +55,7 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
                 basicProperties: props,
                 body: body);
 
-            // Ожидаем подтверждение от брокера с таймаутом; при отказе — исключение
+            // Wait for broker confirmation with a timeout; throw on failure
             if (!channel.WaitForConfirms(TimeSpan.FromSeconds(10)))
             {
                 throw new InvalidOperationException(
@@ -68,7 +68,7 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
         }
     }
 
-    /// <summary>Создаёт соединение и канал при первом использовании либо после обрыва.</summary>
+    /// <summary>Creates the connection and channel on first use or after a disconnect.</summary>
     private IModel EnsureChannel()
     {
         if (_channel is { IsOpen: true }) return _channel;

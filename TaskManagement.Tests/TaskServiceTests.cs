@@ -4,7 +4,7 @@ using TaskManagement.Domain;
 
 namespace TaskManagement.Tests;
 
-/// <summary>In-memory заглушка репозитория задач.</summary>
+/// <summary>In-memory stub of the task repository.</summary>
 public sealed class FakeRepository : ITaskRepository
 {
     public List<TaskItem> Items { get; } = new();
@@ -38,7 +38,7 @@ public sealed class FakeRepository : ITaskRepository
     public Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
 }
 
-/// <summary>Заглушка publisher'а RabbitMQ.</summary>
+/// <summary>Stub RabbitMQ publisher.</summary>
 public sealed class FakePublisher : ITaskEventPublisher
 {
     public List<TaskChangedEvent> Events { get; } = new();
@@ -50,7 +50,7 @@ public sealed class FakePublisher : ITaskEventPublisher
     }
 }
 
-/// <summary>Заглушка синхронного клиента.</summary>
+/// <summary>Stub synchronous client.</summary>
 public sealed class FakeSyncClient : ISyncEventClient
 {
     public List<TaskChangedEvent> Events { get; } = new();
@@ -89,7 +89,7 @@ public sealed class TaskServiceTests
         Assert.Equal("Created", publisher.Events[0].EventType);
         Assert.Single(repository.Outbox);
 
-        // успешная публикация помечает outbox как доставленный — без дублей у диспетчера
+        // successful publish marks the outbox as delivered — no duplicates for the dispatcher
         Assert.NotNull(repository.Outbox[0].DeliveredAt);
     }
 
@@ -168,7 +168,7 @@ public sealed class TaskServiceTests
 
         var task = await service.CreateAsync("Title", null, CancellationToken.None);
 
-        // операция успешна, событие сохранено в outbox для повторной доставки
+        // operation succeeds, event stays in the outbox for redelivery
         Assert.Single(repository.Items);
         Assert.Single(repository.Outbox);
         Assert.Null(repository.Outbox[0].DeliveredAt);
@@ -192,8 +192,8 @@ public sealed class TaskServiceTests
     [Fact]
     public async Task SlowListener_DoesNotDelayTheOperation()
     {
-        // медленный/недоступный слушатель не должен задерживать ответ пользователю:
-        // синхронное уведомление уходит в фон
+        // a slow/unavailable listener must not delay the user response:
+        // the sync notification goes to the background
         var repository = new FakeRepository();
         var publisher = new FakePublisher();
         var syncClient = new SlowSyncClient(TimeSpan.FromSeconds(5));
@@ -204,9 +204,9 @@ public sealed class TaskServiceTests
         sw.Stop();
 
         Assert.True(sw.ElapsedMilliseconds < 1000,
-            $"Операция заняла {sw.ElapsedMilliseconds} мс — ожидание медленного слушателя блокирует запрос");
+            $"Operation took {sw.ElapsedMilliseconds} ms — waiting for the slow listener blocks the request");
 
-        // дождаемся завершения фонового уведомления
+        // wait for the background notification to complete
         await service.WaitForPendingNotificationsAsync(CancellationToken.None);
         Assert.Single(syncClient.Events);
     }
@@ -222,7 +222,7 @@ public sealed class TaskServiceTests
         var task = await service.CreateAsync("Title", null, CancellationToken.None);
         await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
-        // бизнес-операция успешна, событие в RabbitMQ, outbox закрыт
+        // business operation succeeds, event sent to RabbitMQ, outbox closed
         Assert.Single(repository.Items);
         Assert.Single(publisher.Events);
         Assert.NotNull(repository.Outbox[0].DeliveredAt);
@@ -251,7 +251,7 @@ public sealed class TaskServiceTests
             throw new HttpRequestException("Listener unavailable");
     }
 
-    /// <summary>Слушатель, отвечающий медленно (имитация перегрузки/таймаута).</summary>
+    /// <summary>A listener that responds slowly (simulating overload/timeout).</summary>
     private sealed class SlowSyncClient : ISyncEventClient
     {
         private readonly TimeSpan _delay;

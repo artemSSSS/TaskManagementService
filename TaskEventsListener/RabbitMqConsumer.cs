@@ -8,10 +8,10 @@ using TaskManagement.Domain;
 namespace TaskEventsListener;
 
 /// <summary>
-/// Consumer событий задач из RabbitMQ.
-/// Использует manual ack: сообщение подтверждается только после успешной обработки,
-/// при ошибке обрабатывания уходит nack с повторной постановкой в очередь.
-/// Автоматически переподключается к брокеру после обрыва.
+/// Task event consumer from RabbitMQ.
+/// Uses manual ack: a message is acknowledged only after successful processing;
+/// on processing failure it is nack'ed and requeued.
+/// Automatically reconnects to the broker after a disconnect.
 /// </summary>
 public sealed class RabbitMqConsumer : BackgroundService
 {
@@ -58,7 +58,7 @@ public sealed class RabbitMqConsumer : BackgroundService
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
-                // штатная остановка
+                // graceful shutdown
             }
             catch (Exception ex)
             {

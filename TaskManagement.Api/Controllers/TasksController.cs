@@ -1,10 +1,10 @@
-﻿using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc;
 using TaskManagement.Api.Contracts;
 using TaskManagement.Application;
 
 namespace TaskManagement.Api.Controllers;
 
-/// <summary>REST API для управления задачами.</summary>
+/// <summary>REST API for managing tasks.</summary>
 [ApiController]
 [Route("api/tasks")]
 [Produces("application/json")]
@@ -14,7 +14,7 @@ public sealed class TasksController : ControllerBase
 
     public TasksController(ITaskService taskService) => _taskService = taskService;
 
-    /// <summary>Возвращает список всех задач.</summary>
+    /// <summary>Returns the list of all tasks.</summary>
     [HttpGet]
     [ProducesResponseType(typeof(IEnumerable<TaskResponse>), StatusCodes.Status200OK)]
     public async Task<ActionResult<IEnumerable<TaskResponse>>> GetAll(CancellationToken ct)
@@ -23,7 +23,7 @@ public sealed class TasksController : ControllerBase
         return Ok(tasks.Select(TaskResponse.From));
     }
 
-    /// <summary>Возвращает задачу по идентификатору.</summary>
+    /// <summary>Returns a task by identifier.</summary>
     [HttpGet("{id:guid}")]
     [ProducesResponseType(typeof(TaskResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]
@@ -33,7 +33,7 @@ public sealed class TasksController : ControllerBase
         return task is null ? NotFound() : Ok(TaskResponse.From(task));
     }
 
-    /// <summary>Создаёт новую задачу.</summary>
+    /// <summary>Creates a new task.</summary>
     [HttpPost]
     [ProducesResponseType(typeof(TaskResponse), StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -45,7 +45,7 @@ public sealed class TasksController : ControllerBase
         return CreatedAtAction(nameof(GetById), new { id = task.Id }, TaskResponse.From(task));
     }
 
-    /// <summary>Частично обновляет задачу (null-поля не изменяются).</summary>
+    /// <summary>Partially updates a task (null fields are left unchanged).</summary>
     [HttpPut("{id:guid}")]
     [ProducesResponseType(typeof(TaskResponse), StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
@@ -61,7 +61,7 @@ public sealed class TasksController : ControllerBase
         return task is null ? NotFound() : Ok(TaskResponse.From(task));
     }
 
-    /// <summary>Удаляет задачу.</summary>
+    /// <summary>Deletes a task.</summary>
     [HttpDelete("{id:guid}")]
     [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType(StatusCodes.Status404NotFound)]

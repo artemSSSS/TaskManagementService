@@ -4,8 +4,8 @@ using TaskManagement.Domain;
 namespace TaskManagement.Tests;
 
 /// <summary>
-/// Тесты in-memory EventStore слушателя: ограничение размера,
-/// порядок событий, потокобезопасность.
+/// Tests for the listener's in-memory EventStore: size limit,
+/// event order, thread safety.
 /// </summary>
 public sealed class EventStoreTests
 {
@@ -43,7 +43,7 @@ public sealed class EventStoreTests
     {
         var store = new EventStore();
 
-        // добавляем 1500 событий при лимите 1000
+        // add 1500 events with a limit of 1000
         for (int i = 0; i < 1500; i++)
         {
             store.Add(MakeEvent("Event" + i));
@@ -51,14 +51,14 @@ public sealed class EventStoreTests
 
         var result = store.GetAll();
 
-        // хранилище не должно расти бесконечно
+        // the store must not grow without bound
         Assert.Equal(1000, result.Count);
 
-        // самые старые (0..499) вытеснены
+        // the oldest ones (0..499) are evicted
         Assert.DoesNotContain(result, x => x.Title == "Event0");
         Assert.DoesNotContain(result, x => x.Title == "Event499");
 
-        // самые новые (1000..1499) на месте
+        // the newest ones (1000..1499) are in place
         Assert.Contains(result, x => x.Title == "Event1000");
         Assert.Contains(result, x => x.Title == "Event1499");
     }
@@ -80,8 +80,8 @@ public sealed class EventStoreTests
 
         await Task.WhenAll(tasks);
 
-        // 4*500 = 2000 событий при лимите 1000 — хранилище должно
-        // выжить без исключений и не превысить лимит
+        // 4*500 = 2000 events with a limit of 1000 — the store must
+        // survive without exceptions and not exceed the limit
         Assert.True(store.GetAll().Count <= 1000);
     }
 

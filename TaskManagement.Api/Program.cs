@@ -8,24 +8,24 @@ using TaskManagement.Infrastructure;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// --- БД и миграции ---
+// --- Database and migrations ---
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseNpgsql(builder.Configuration.GetConnectionString("Postgres")));
 
 builder.Services.AddHealthChecks().AddDbContextCheck<AppDbContext>("postgres");
 
-// --- Слои приложения ---
+// --- Application layers ---
 builder.Services.AddScoped<ITaskRepository, EfTaskRepository>();
 builder.Services.AddScoped<IOutboxRepository, EfOutboxRepository>();
 builder.Services.AddScoped<ITaskService, TaskService>();
 
-// --- Инфраструктура доставки событий ---
+// --- Event delivery infrastructure ---
 builder.Services.AddSingleton<ITaskEventPublisher, RabbitMqPublisher>();
 
-// Персистентная повторная доставка событий из outbox
+// Persistent redelivery of events from the outbox
 builder.Services.AddHostedService<OutboxDispatcher>();
 
-// Синхронный клиент с retry на временные сбои слушателя
+// Sync client with retry on transient listener failures
 builder.Services.AddHttpClient<ISyncEventClient, SyncEventClient>((sp, client) =>
 {
     client.BaseAddress = new Uri(
@@ -50,14 +50,14 @@ builder.Services.AddOpenTelemetry()
 
 var app = builder.Build();
 
-// Применяем миграции при старте
+// Apply migrations at startup
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
     db.Database.Migrate();
 }
 
-// Единая обработка необработанных исключений (ProblemDetails)
+// Centralized unhandled exception handling (ProblemDetails)
 app.UseExceptionHandler(errorApp =>
 {
     errorApp.Run(async context =>
@@ -96,8 +96,8 @@ app.UseExceptionHandler(errorApp =>
 app.MapControllers();
 app.MapHealthChecks("/health");
 
-// Graceful shutdown: даём фоновым best-effort sync-уведомлениям завершиться,
-// чтобы не обрывать отправку на середине.
+// Graceful shutdown: let background best-effort sync notifications finish
+// so that sending is not cut off midway.
 var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
 lifetime.ApplicationStopping.Register(() =>
 {

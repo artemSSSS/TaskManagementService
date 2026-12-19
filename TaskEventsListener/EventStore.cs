@@ -4,8 +4,8 @@ using TaskManagement.Domain;
 namespace TaskEventsListener;
 
 /// <summary>
-/// In-memory хранилище полученных событий с ограничением размера.
-/// При превышении лимита старые события вытесняются.
+/// In-memory store of received events with a size limit.
+/// When the limit is exceeded, the oldest events are evicted.
 /// </summary>
 public sealed class EventStore
 {
@@ -13,7 +13,7 @@ public sealed class EventStore
 
     private readonly ConcurrentQueue<TaskChangedEvent> _events = new();
 
-    /// <summary>Добавляет событие, при необходимости вытесняя самые старые.</summary>
+    /// <summary>Adds an event, evicting the oldest ones if needed.</summary>
     public void Add(TaskChangedEvent evt)
     {
         _events.Enqueue(evt);
@@ -21,6 +21,6 @@ public sealed class EventStore
         while (_events.Count > MaxEvents && _events.TryDequeue(out _)) { }
     }
 
-    /// <summary>Возвращает все события в хронологическом порядке.</summary>
+    /// <summary>Returns all events in chronological order.</summary>
     public IReadOnlyCollection<TaskChangedEvent> GetAll() => _events.ToArray();
 }

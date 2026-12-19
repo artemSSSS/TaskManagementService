@@ -6,8 +6,8 @@ using TaskManagement.Domain;
 namespace TaskManagement.Application;
 
 /// <summary>
-/// Гарантированная доставка событий из outbox: периодический фоновый сервис,
-/// который отправляет в RabbitMQ все недоставленные сообщения и помечает их доставленными.
+/// Guaranteed delivery of events from the outbox: a periodic background service
+/// that publishes all undelivered messages to RabbitMQ and marks them as delivered.
 /// </summary>
 public sealed class OutboxDispatcher : BackgroundService
 {
@@ -50,8 +50,8 @@ public sealed class OutboxDispatcher : BackgroundService
         var outbox = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
         var publisher = scope.ServiceProvider.GetRequiredService<ITaskEventPublisher>();
 
-        // Атомарная выдача (SKIP LOCKED): сообщение уже помечено в обработке,
-        // параллельный диспетчер его не получит.
+        // Atomic dequeue (SKIP LOCKED): the message is already marked as
+        // being processed, a parallel dispatcher will not pick it up.
         var pending = await outbox.DequeueUndeliveredAsync(BatchSize, ct);
         if (pending.Count == 0) return;
 
@@ -70,7 +70,7 @@ public sealed class OutboxDispatcher : BackgroundService
             }
             catch (Exception ex)
             {
-                // Возвращаем в очередь для повторной попытки на следующем цикле
+                // Return to the queue for a retry on the next cycle
                 _logger.LogWarning(ex,
                     "Failed to dispatch outbox message {Id}, will retry", message.Id);
                 await outbox.MarkUndeliveredAsync(new[] { message.Id }, ct);

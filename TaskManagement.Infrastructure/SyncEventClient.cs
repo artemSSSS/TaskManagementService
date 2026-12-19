@@ -5,8 +5,8 @@ using TaskManagement.Domain;
 namespace TaskManagement.Infrastructure;
 
 /// <summary>
-/// HTTP-клиент синхронного уведомления сервиса-слушателя о событиях задач.
-/// Retry на временные сбои настраивается в DI (StandardResilienceHandler).
+/// HTTP client for synchronously notifying the listener service about task events.
+/// Retry on transient failures is configured in DI (StandardResilienceHandler).
 /// </summary>
 public sealed class SyncEventClient : ISyncEventClient
 {

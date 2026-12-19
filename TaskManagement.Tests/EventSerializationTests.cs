@@ -4,8 +4,8 @@ using TaskManagement.Domain;
 namespace TaskManagement.Tests;
 
 /// <summary>
-/// Тесты контракта сериализации: payload события в outbox должен
-/// round-trip'иться без потерь, иначе события молча теряются при диспетчеризации.
+/// Serialization contract tests: the event payload in the outbox must
+/// round-trip without losses, otherwise events are silently lost during dispatch.
 /// </summary>
 public sealed class EventSerializationTests
 {
