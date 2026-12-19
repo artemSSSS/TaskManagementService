@@ -30,43 +30,80 @@ Wait until everything is `Healthy` (takes ~30 seconds on the first build):
 
 ## Basic usage (a few commands to poke at it)
 
-PowerShell examples; the bash/curl equivalent is shown for the first one.
+Each command is shown per platform. PowerShell works out of the box on Windows,
+macOS and Linux; curl is preinstalled on macOS and Linux.
 
 ### Create a task
+
+Windows (PowerShell):
 
     $t = Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
       -ContentType "application/json" `
       -Body '{"title":"Buy milk","description":"Test case 1"}'
     $t
 
-```bash
-curl -X POST http://localhost:8080/api/tasks \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Buy milk","description":"Test case 1"}'
-```
+macOS / Linux (bash, zsh):
+
+    t=$(curl -s -X POST http://localhost:8080/api/tasks \
+      -H "Content-Type: application/json" \
+      -d '{"title":"Buy milk","description":"Test case 1"}')
+    echo "$t"
 
 ### List all tasks
 
+Windows (PowerShell):
+
     Invoke-RestMethod http://localhost:8080/api/tasks
+
+macOS / Linux:
+
+    curl -s http://localhost:8080/api/tasks
 
 ### Get a single task
 
+Windows (PowerShell):
+
     Invoke-RestMethod "http://localhost:8080/api/tasks/$($t.id)"
+
+macOS / Linux (extracting the id with jq; any JSON parser works):
+
+    id=$(echo "$t" | jq -r .id)
+    curl -s "http://localhost:8080/api/tasks/$id"
 
 ### Update a task (partial: only send the fields you want to change)
 
+Windows (PowerShell):
+
     Invoke-RestMethod -Method Put "http://localhost:8080/api/tasks/$($t.id)" `
       -ContentType "application/json" -Body '{"status":1}'
+
+macOS / Linux:
+
+    curl -s -X PUT "http://localhost:8080/api/tasks/$id" \
+      -H "Content-Type: application/json" \
+      -d '{"status":1}'
 
 Statuses: `0 = New`, `1 = InProgress`, `2 = Done`.
 
 ### Delete a task
 
+Windows (PowerShell):
+
     Invoke-RestMethod -Method Delete "http://localhost:8080/api/tasks/$($t.id)"
+
+macOS / Linux (prints the status code):
+
+    curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "http://localhost:8080/api/tasks/$id"
 
 ### Look at the events the listener received
 
+Windows (PowerShell):
+
     Invoke-RestMethod http://localhost:8081/api/task-events
+
+macOS / Linux:
+
+    curl -s http://localhost:8081/api/task-events
 
 Every task change reaches the listener twice: once through the synchronous HTTP channel,
 once through RabbitMQ (see the "Reliability" section below).
@@ -119,8 +156,8 @@ Run it locally (requires Docker):
 The suite runs as the `integration-tests` job in CI (`.github/workflows/ci.yml`)
 after the unit tests pass on every push and pull request.
 
-TEST_CASES.md still documents the same scenarios as manual curl/PowerShell commands
-for interactive exploration.
+TEST_CASES.md still documents the same scenarios as manual commands
+(PowerShell and macOS/Linux variants) for interactive exploration.
 
 ### Cleanup
 
