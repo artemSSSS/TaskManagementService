@@ -83,28 +83,30 @@ public sealed class EventStoreEdgeCaseTests
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
         var failures = new System.Collections.Concurrent.ConcurrentQueue<Exception>();
 
-        var writer = Task.Run(() =>
+                // The load is applied in chunks that yield to the scheduler (see ThreadPoolWork):
+        // an uninterrupted spin loop holds its pool thread for the whole 2 s and starves
+        // the async tests running in parallel with it, until the thread pool grows slowly
+        // enough that their own timing assertions fail on a small CI runner.
+        var writer = Task.Run(async () =>
         {
             try
             {
                 int i = 0;
-                while (!cts.Token.IsCancellationRequested)
-                {
-                    store.Add(MakeEvent("W" + i++));
-                }
+                await ThreadPoolWork.LoopUntilCancelledAsync(cts.Token,
+                    () => store.Add(MakeEvent("W" + i++)));
             }
             catch (Exception ex) { failures.Enqueue(ex); }
         });
 
-        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
         {
             try
             {
-                while (!cts.Token.IsCancellationRequested)
+                await ThreadPoolWork.LoopUntilCancelledAsync(cts.Token, () =>
                 {
                     // exercise the read path only: it must never throw
                     _ = store.GetAll().Count;
-                }
+                });
             }
             catch (Exception ex) { failures.Enqueue(ex); }
         })).ToArray();
