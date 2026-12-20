@@ -45,6 +45,8 @@ internal sealed record LatencyStats(
 /// The tests use unique titles and do not depend on other tests' state.
 /// They are marked with the Load trait so they can be excluded from quick runs:
 ///   dotnet test --filter "Category!=Load"
+/// They are intentionally NOT part of CI: the thresholds measure runner
+/// hardware (shared 2-core VMs), so they are designed to be run locally.
 /// </summary>
 [Collection("integration")]
 [Trait("Category", "Load")]

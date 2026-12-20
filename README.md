@@ -162,7 +162,7 @@ container mid-run and verify recovery.
 | `ValidationTests` | malformed JSON, missing/empty/oversized fields, wrong content type, unknown routes and methods, bad ids, boundary lengths |
 | `EdgeCaseFlowTests` | concurrent creates/updates/deletes of the same resource, update/delete races, max-length titles, full lifecycle event accounting |
 | `ReliabilityTests` | TC-7, TC-8: broker and listener killed mid-run, the API keeps serving and no event is lost |
-| `LoadTests` | sustained write throughput, burst spikes, mixed read/write traffic, update storms, a short soak for latency degradation |
+| `LoadTests` | sustained write throughput, burst spikes, mixed read/write traffic, update storms, a short soak for latency degradation — **local only, not run in CI** (see below) |
 
 Run it locally (requires Docker):
 
@@ -172,13 +172,17 @@ Only functional tests, skipping the slow load ones:
 
     dotnet test TaskManagement.Tests.Integration --filter "Category!=Load"
 
-Only load tests:
+Only load tests (local run, see the note below):
 
     dotnet test TaskManagement.Tests.Integration --filter "Category=Load"
 
-In CI the functional suite runs on every push/PR, and the load suite runs as a
-separate dependent job (see `.github/workflows/ci.yml`), so runner hardware noise
-doesn't turn functional CI red.
+In CI only the functional suite runs (unit + integration) on every push/PR
+(see `.github/workflows/ci.yml`). The load suite is intentionally excluded from
+CI: throughput/latency assertions (`p95 < 2s`, `> 100 req/s`) measure the runner
+hardware, not the code — GitHub-hosted runners are shared 2-core VMs whose noise
+makes such thresholds flaky (e.g. 500 creates taking 6.4s instead of 5.0s on a
+loaded runner while p95 stays within bounds). Run them locally against the
+docker compose stack, where the machine is yours and the numbers are meaningful.
 
 TEST_CASES.md still documents the same scenarios as manual commands
 (PowerShell and macOS/Linux variants) for interactive exploration.
