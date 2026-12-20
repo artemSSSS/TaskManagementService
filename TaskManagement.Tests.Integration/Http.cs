@@ -38,6 +38,40 @@ internal static class Http
         return Deserialize<TaskDto>(response);
     }
 
+    /// <summary>
+    /// PUTs a partial update and only reports the status code (never throws on 4xx),
+    /// used by tests that assert on the status of a concurrent outcome.
+    /// </summary>
+    public static async Task<HttpStatusCode> UpdateStatusAsync(HttpClient client, Guid id, string jsonBody)
+    {
+        using var content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+        try
+        {
+            var response = await client.PutAsync($"/api/tasks/{id}", content);
+            return response.StatusCode;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            return UnreachableStatus.Value;
+        }
+    }
+
+    /// <summary>
+    /// DELETEs a path and only reports the status code (never throws on 4xx).
+    /// </summary>
+    public static async Task<HttpStatusCode> DeleteStatusAsync(HttpClient client, string path)
+    {
+        try
+        {
+            var response = await client.DeleteAsync(path);
+            return response.StatusCode;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            return UnreachableStatus.Value;
+        }
+    }
+
     /// <summary>GETs all events stored by the listener.</summary>
     public static async Task<List<EventDto>> GetListenerEventsAsync(HttpClient listener)
     {

@@ -132,29 +132,53 @@ Run a single test group:
 
 ### Covered areas
 
-| Test file | What it verifies | Cases |
-|---|---|---|
-| `TaskServiceTests` | CRUD, partial updates, RabbitMQ/listener failures don't break the operation, event stays in the outbox, slow listener doesn't delay the response | 10 |
-| `OutboxDispatcherTests` | delivery and marking, return to the queue on publish failure, broken payload doesn't block the loop, empty queue | 4 |
-| `EventSerializationTests` | lossless round-trip of the event payload (all event types and statuses) | 5 |
-| `EventStoreTests` | 1000-event limit with eviction of old ones, chronological order, working from 4 threads | 4 |
-| `ContractValidationTests` | `[Required]`/`[StringLength]` present on contracts, nullable status for partial update, `TaskResponse` mapping | 8 |
+| Test file | What it verifies |
+|---|---|
+| `TaskServiceTests` | CRUD, partial updates, RabbitMQ/listener failures don't break the operation, event stays in the outbox, slow listener doesn't delay the response |
+| `TaskServiceEdgeCaseTests` | missing-entity paths, repeated deletes, exact max-length and unicode titles, idempotent updates, event payload matches state at commit time, cancelled tokens |
+| `TaskServiceConcurrencyTests` | parallel creates/updates/deletes: no lost outbox messages, last-write-wins, exactly one delete winner, no deadlock with a slow publisher |
+| `TaskServiceConflictTests` | a lost database race becomes "not found" instead of an exception, and emits no event for the operation that was rolled back |
+| `TaskControllerTests` | HTTP status mapping: 201/200/204/400/404, response shape |
+| `OutboxDispatcherTests` | delivery and marking, return to the queue on publish failure, broken payload doesn't block the loop, empty queue |
+| `OutboxDispatcherEdgeCaseTests` | batching, broker errors, cancellation, malformed payloads, repository failures |
+| `EventSerializationTests` | lossless round-trip of the event payload (all event types and statuses) |
+| `EventStoreTests` / `EventStoreEdgeCaseTests` | 1000-event limit with exact eviction of the oldest, snapshot semantics, concurrent readers and writers, field fidelity |
+| `TaskItemDomainTests` | stable numeric status values and the wire contract of the event payload (property names, unknown-field tolerance) |
+| `ContractValidationTests` | `[Required]`/`[StringLength]` present on contracts, nullable status for partial update, `TaskResponse` mapping |
+| `TaskServiceLoggingTests` | error vs warning level on the failure paths, silence on the happy path |
 
 ## Integration tests (automated end-to-end)
 
 `TaskManagement.Tests.Integration` contains real xUnit integration tests covering
-all test cases from TEST_CASES.md (TC-1..TC-8). A shared fixture builds and starts the
+all test cases from TEST_CASES.md. A shared fixture builds and starts the
 whole stack via docker compose (PostgreSQL + RabbitMQ + listener + API), waits for
 healthchecks, runs the tests against the live services and tears everything down
 afterwards. The reliability tests actually kill the RabbitMQ broker and the listener
 container mid-run and verify recovery.
 
+| Test file | What it verifies |
+|---|---|
+| `CrudFlowTests` | TC-1..TC-6 through real HTTP: create, validate, list, update, delete, event trail |
+| `ValidationTests` | malformed JSON, missing/empty/oversized fields, wrong content type, unknown routes and methods, bad ids, boundary lengths |
+| `EdgeCaseFlowTests` | concurrent creates/updates/deletes of the same resource, update/delete races, max-length titles, full lifecycle event accounting |
+| `ReliabilityTests` | TC-7, TC-8: broker and listener killed mid-run, the API keeps serving and no event is lost |
+| `LoadTests` | sustained write throughput, burst spikes, mixed read/write traffic, update storms, a short soak for latency degradation |
+
 Run it locally (requires Docker):
 
     dotnet test TaskManagement.Tests.Integration
 
-The suite runs as the `integration-tests` job in CI (`.github/workflows/ci.yml`)
-after the unit tests pass on every push and pull request.
+Only functional tests, skipping the slow load ones:
+
+    dotnet test TaskManagement.Tests.Integration --filter "Category!=Load"
+
+Only load tests:
+
+    dotnet test TaskManagement.Tests.Integration --filter "Category=Load"
+
+In CI the functional suite runs on every push/PR, and the load suite runs as a
+separate dependent job (see `.github/workflows/ci.yml`), so runner hardware noise
+doesn't turn functional CI red.
 
 TEST_CASES.md still documents the same scenarios as manual commands
 (PowerShell and macOS/Linux variants) for interactive exploration.
@@ -172,8 +196,8 @@ TEST_CASES.md still documents the same scenarios as manual commands
 - **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository`, `EfOutboxRepository` with `FOR UPDATE SKIP LOCKED`), reliable `RabbitMqPublisher`, HTTP client `SyncEventClient`, EF migrations.
 - **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry.
 - **TaskEventsListener** — a separate service: REST endpoint for synchronous notifications + RabbitMQ consumer (manual ack, auto-reconnect), bounded in-memory EventStore (max 1000 events).
-- **TaskManagement.Tests** — 31 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API contracts (validation attributes and DTO mapping).
-- **TaskManagement.Tests.Integration** — 8 end-to-end tests (TC-1..TC-8) running against a real docker compose stack managed by a shared xUnit fixture; includes failure-injection tests that stop RabbitMQ / the listener and verify recovery.
+- **TaskManagement.Tests** — 91 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API controllers and contracts (validation attributes, status mapping, DTO shape).
+- **TaskManagement.Tests.Integration** — 54 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows, request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak).
 
 ## Reliability (production-grade decisions)
 
@@ -198,6 +222,12 @@ TEST_CASES.md still documents the same scenarios as manual commands
 8. **EF migrations instead of EnsureCreated.** The DB schema is versioned (`Database.Migrate()` at startup).
 9. **Healthchecks** at `/health`: the API checks PostgreSQL availability, the listener — RabbitMQ state.
 10. **Observability**: structured logging in both services, OpenTelemetry traces with service names.
+11. **Concurrency conflicts are business outcomes, not server errors.** When two requests race
+    for the same task (two deletes, or an update against a delete), the loser's write affects zero
+    rows. EF Core's `DbUpdateConcurrencyException` is translated by the repository into the
+    application-level `TaskConflictException`, the change tracker is cleared so no orphan outbox row
+    can be committed, and `TaskService` reports "not found" — the client gets 404 instead of 500,
+    and subscribers never see an event for a change that was rolled back.
 
 ### How this is verified
 
@@ -213,6 +243,7 @@ TEST_CASES.md still documents the same scenarios as manual commands
 | 8. EF migrations | — | TC-1 (startup with a clean DB) |
 | 9. Healthchecks | — | all TCs |
 | 10. Observability | — | container logs |
+| 11. Concurrency conflicts are 404, not 500 | `TaskServiceConflictTests`, `TaskServiceConcurrencyTests` | TC-9, `EdgeCaseFlowTests` |
 
 Items marked "—" in the unit-test column cannot be verified without a real
 PostgreSQL/RabbitMQ (would require Testcontainers): there, the actual behavior of

@@ -33,7 +33,28 @@ public sealed class EfTaskRepository : ITaskRepository
         }
     }
 
-    public Task SaveChangesAsync(CancellationToken ct) => _db.SaveChangesAsync(ct);
+        /// <summary>
+    /// Saves changes, translating persistence concurrency conflicts into the
+    /// application-level <see cref="TaskConflictException"/>, so that business
+    /// logic does not depend on EF Core types.
+    /// </summary>
+    public async Task SaveChangesAsync(CancellationToken ct)
+    {
+        try
+        {
+            await _db.SaveChangesAsync(ct);
+        }
+        catch (DbUpdateConcurrencyException ex)
+        {
+            // The row was changed or removed by a concurrent request after it was
+            // loaded. The implicit transaction is rolled back and nothing is
+            // persisted; clear the change tracker so no part of this unit of work
+            // (e.g. the outbox row) can be committed by a later save.
+            _db.ChangeTracker.Clear();
+            throw new TaskConflictException(
+                "The task was modified concurrently; the operation was not applied.", ex);
+        }
+    }
 }
 
 /// <summary>

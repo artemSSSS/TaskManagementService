@@ -5,7 +5,7 @@ using TaskManagement.Domain;
 namespace TaskManagement.Tests;
 
 /// <summary>In-memory stub of the task repository.</summary>
-public sealed class FakeRepository : ITaskRepository
+public class FakeRepository : ITaskRepository
 {
     public List<TaskItem> Items { get; } = new();
     public List<OutboxMessage> Outbox { get; } = new();
@@ -35,7 +35,7 @@ public sealed class FakeRepository : ITaskRepository
         }
     }
 
-    public Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
+    public virtual Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>Stub RabbitMQ publisher.</summary>

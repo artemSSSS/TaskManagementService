@@ -66,7 +66,7 @@ public sealed class TaskService : ITaskService
         return task;
     }
 
-    public async Task<TaskItem?> UpdateAsync(
+        public async Task<TaskItem?> UpdateAsync(
         Guid id,
         string? title,
         string? description,
@@ -82,7 +82,19 @@ public sealed class TaskService : ITaskService
 
         task.UpdatedAt = DateTime.UtcNow;
 
-        await CommitWithEventAsync(task, "Updated", ct);
+        try
+        {
+            await CommitWithEventAsync(task, "Updated", ct);
+        }
+        catch (TaskConflictException ex)
+        {
+            // A concurrent request deleted the task while this update was in flight:
+            // nothing was persisted, so from the caller's point of view it no longer exists.
+            _logger.LogInformation(ex,
+                "Update of task {TaskId} conflicted with a concurrent change; reporting not found", id);
+            return null;
+        }
+
         return task;
     }
 
@@ -92,7 +104,21 @@ public sealed class TaskService : ITaskService
         if (task is null) return false;
 
         _repository.Delete(task);
-        await CommitWithEventAsync(task, "Deleted", ct);
+
+        try
+        {
+            await CommitWithEventAsync(task, "Deleted", ct);
+        }
+        catch (TaskConflictException ex)
+        {
+            // Another request deleted the task first. Nothing was persisted (no event
+            // was emitted for this lost race), and the task is gone: report "not found"
+            // instead of surfacing an error to the client.
+            _logger.LogInformation(ex,
+                "Delete of task {TaskId} lost a race with a concurrent delete; reporting not found", id);
+            return false;
+        }
+
         return true;
     }
 

@@ -188,6 +188,40 @@ the sync call will retry in the background and fail without affecting the reques
     #    this is expected and marked as non-critical (any platform):
     docker compose logs api | grep "Sync listener notification failed"
 
+## TC-9. CONCURRENCY: a lost delete race returns 404, never 500
+
+Several clients deleting the same task at the same instant race in the database.
+Exactly one wins (204); the others must be told the task is gone (404).
+A lost race is a normal business outcome, so the API must **never** answer 5xx.
+
+Windows (PowerShell):
+
+    $t = Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
+      -ContentType "application/json" -Body '{"title":"race"}'
+    $client = New-Object System.Net.Http.HttpClient
+    $reqs = 1..8 | ForEach-Object { $client.DeleteAsync("http://localhost:8080/api/tasks/$($t.id)") }
+    [System.Threading.Tasks.Task]::WaitAll($reqs)
+    $reqs | ForEach-Object { [int]$_.Result.StatusCode } | Group-Object |
+      Format-Table Name, Count
+    # expected: one 204, the rest 404, no 500
+
+macOS / Linux:
+
+    id=$(curl -s -X POST http://localhost:8080/api/tasks \
+      -H "Content-Type: application/json" -d '{"title":"race"}' | jq -r .id)
+    for i in $(seq 8); do
+      curl -s -o /dev/null -w "%{http_code}\n" -X DELETE "http://localhost:8080/api/tasks/$id" &
+    done
+    wait
+    # expected: one 204, the rest 404, no 500
+
+Why it works: the row is loaded, then deleted; if a concurrent transaction removed it
+first, the database reports that zero rows were affected. EF Core raises
+`DbUpdateConcurrencyException`, the repository translates it into the application-level
+`TaskConflictException` and rolls the unit of work back (so no orphan outbox event is
+committed), and `TaskService` turns it into "not found". The same applies to a PUT that
+loses a race with a DELETE: it gets 404 instead of 500.
+
 ## Cleanup
 
     docker compose down -v     # remove containers and database data

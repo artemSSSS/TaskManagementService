@@ -58,8 +58,14 @@ jobs:
 
       # The stack (postgres + rabbitmq + listener + api) is managed by the test
       # fixture itself via docker compose; docker is preinstalled on the runner.
+      # Load tests are excluded here: they are run by the dedicated "load-tests"
+      # job so that PR feedback stays fast and latency thresholds (which depend on
+      # runner hardware) don't make functional CI flaky.
       - name: Run integration tests
-        run: dotnet test TaskManagement.Tests.Integration/TaskManagement.Tests.Integration.csproj --no-build --verbosity normal --logger "trx;LogFileName=integration.trx"
+        run: >
+          dotnet test TaskManagement.Tests.Integration/TaskManagement.Tests.Integration.csproj
+          --no-build --verbosity normal --logger "trx;LogFileName=integration.trx"
+          --filter "Category!=Load"
 
       - name: Dump compose logs on failure
         if: failure()
@@ -71,4 +77,42 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: integration-test-results
+          path: "**/TestResults/*.trx"
+
+  load-tests:
+    name: Load tests (xunit + docker compose)
+    runs-on: ubuntu-latest
+    needs: unit-tests
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore TaskManagement.sln
+
+      - name: Build
+        run: dotnet build TaskManagement.Tests.Integration/TaskManagement.Tests.Integration.csproj --no-restore
+
+      - name: Run load tests
+        run: >
+          dotnet test TaskManagement.Tests.Integration/TaskManagement.Tests.Integration.csproj
+          --no-build --verbosity normal --logger "trx;LogFileName=load.trx"
+          --filter "Category=Load"
+
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs --no-color || true
+        continue-on-error: true
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-test-results
           path: "**/TestResults/*.trx"
