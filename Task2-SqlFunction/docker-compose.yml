@@ -1,0 +1,33 @@
+# docker compose для Задания 2: Postgres + автоматический прогон тестов функции.
+# Запуск:    docker compose -f Task2-SqlFunction/docker-compose.yml up --build
+# Остановка: docker compose -f Task2-SqlFunction/docker-compose.yml down -v
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: task2-postgres
+    environment:
+      POSTGRES_DB: payments
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "55432:5432"
+    volumes:
+      # Скрипты применяются автоматически при первом старте контейнера
+      - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d payments"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  tester:
+    image: postgres:16
+    container_name: task2-tester
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./db:/scripts:ro
+      - ./tester/run_tests.sh:/run_tests.sh:ro
+    entrypoint: ["bash", "/run_tests.sh"]

@@ -3,7 +3,11 @@
 A task management backend service plus an event listener service.
 Stack: .NET 8, ASP.NET Core Web API, EF Core + PostgreSQL, RabbitMQ, OpenTelemetry, Docker Compose.
 
-The original assignment is in [Task.md](Task.md) (Russian).
+The repository contains two independent assignments from [Task.md](Task.md):
+
+- **Task 1** — this service: task CRUD API + event listener (sync HTTP channel and RabbitMQ outbox).
+- **Task 2** — a standalone SQL table-valued function returning daily payment totals per client ([`Task2-SqlFunction/`](Task2-SqlFunction)). It has its own docker compose stack and is fully self-contained.
+
 Full manual end-to-end test cases are in [TEST_CASES.md](TEST_CASES.md).
 
 ---
@@ -263,3 +267,81 @@ docker compose services both locally and in CI.
 
 All commands from "Basic usage" and the test cases in TEST_CASES.md can be run against the
 locally running services. Unit tests: `dotnet test`.
+
+---
+
+## Task 2: SQL function for daily payment totals
+
+An independent assignment (see Task.md, "Задание 2") implemented as a PostgreSQL
+table-valued function. Everything lives in [`Task2-SqlFunction/`](Task2-SqlFunction)
+and shares nothing with Task 1 — no build, no .NET code, just SQL scripts and a
+compose file.
+
+### What it does
+
+`client.fn_client_daily_payments(p_client_id, p_sd, p_ed)` returns one row per day
+over the interval `[p_sd .. p_ed]` (type `date`, inclusive on both ends): the total
+payment amount for that day, or `0` if there were no payments. The interval may span
+multiple years (a calendar is generated with `generate_series` and left-joined with
+the actual daily sums).
+
+Expected behavior from the task example (ClientId = 1, 2022-01-02 .. 2022-01-07):
+
+    Dt          total_amount
+    2022-01-02           0
+    2022-01-03         100
+    2022-01-04           0
+    2022-01-05         450   (200 + 250)
+    2022-01-06           0
+    2022-01-07          50
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `db/01_schema_and_function.sql` | Schema (`client.payments`), index, and the function itself |
+| `db/02_tests.sql` | 15 automated checks: the two examples from the task + edge cases (boundary instants, single-day interval, client isolation, sorted/complete calendar, cross-year and leap-day intervals, negative amounts, multi-year spans, same-day summation, client without payments, swapped bounds) |
+| `db/03_demo.sql` | Demo output shown by the tester container |
+| `tester/run_tests.sh` | Tester entrypoint: runs the demo, then the tests; exits non-zero on any FAIL |
+| `docker-compose.yml` | PostgreSQL (port 55432, applies `db/*.sql` on first start) + one-shot tester container |
+| `run.ps1` / `run.sh` | One-command wrapper: start, verify, tear down |
+
+### How to run and verify
+
+One command does everything — starts PostgreSQL, applies the scripts automatically,
+runs the tests in a one-shot tester container, prints the results and cleans up:
+
+Windows:
+
+    powershell -ExecutionPolicy Bypass -File Task2-SqlFunction\run.ps1
+
+macOS / Linux:
+
+    bash Task2-SqlFunction/run.sh
+
+Expected ending of the output:
+
+    === Function demo ===
+    ... demo tables ...
+    === Running automated tests (02_tests.sql) ===
+    PASS
+    ... (15 lines, one per test)
+    RESULT: PASS — all tests passed successfully
+
+Or manually with docker compose (keeps the database running so you can query it):
+
+    docker compose -f Task2-SqlFunction/docker-compose.yml up --build
+
+Then inspect the function directly (Postgres listens on host port **55432**, user/password `postgres`/`postgres`, database `payments`):
+
+    SELECT * FROM client.fn_client_daily_payments(1, '2022-01-02', '2022-01-07');
+
+And re-run the full test suite against the live database:
+
+    docker exec -i task2-postgres psql -U postgres -d payments -t -A < Task2-SqlFunction/db/02_tests.sql
+
+Every line should be `PASS`. To see what the tester container printed: `docker logs task2-tester`.
+
+Cleanup:
+
+    docker compose -f Task2-SqlFunction/docker-compose.yml down -v
