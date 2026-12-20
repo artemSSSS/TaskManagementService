@@ -116,29 +116,61 @@ macOS / Linux:
 
 The main "production-grade" test. Kill the broker, perform operations, bring it back and verify that the events **are delivered afterwards**.
 
-    # 1. Kill RabbitMQ (any platform)
+Step 1 — Kill RabbitMQ (same on all platforms):
+
     docker compose stop rabbitmq
 
-    # 2. Create a task DESPITE the dead broker — the API responds 201 as if nothing happened
-    #
-    # Windows (PowerShell):
-    Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
-      -ContentType "application/json" -Body '{"title":"Survivor","description":"Created while RabbitMQ is down"}'
-    #
-    # macOS / Linux:
-    curl -s -X POST http://localhost:8080/api/tasks \
+Step 2 — Create a task DESPITE the dead broker — the API responds 201 as if nothing happened:
+
+Windows (PowerShell):
+
+    $t = Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
+      -ContentType "application/json" `
+      -Body '{"title":"Survivor","description":"Created while RabbitMQ is down"}'
+    $t
+
+macOS / Linux:
+
+    t=$(curl -s -X POST http://localhost:8080/api/tasks \
       -H "Content-Type: application/json" \
-      -d '{"title":"Survivor","description":"Created while RabbitMQ is down"}'
+      -d '{"title":"Survivor","description":"Created while RabbitMQ is down"}')
+    echo "$t"
 
-    # 3. Make sure the listener healthcheck honestly shows the degradation, while the API is alive
+Step 3 — Make sure the listener healthcheck honestly shows the degradation (503), while the API is alive:
+
+Windows (PowerShell):
+
+    (Invoke-WebRequest -Uri http://localhost:8081/health -UseBasicParsing -SkipHttpErrorCheck).StatusCode   # => 503
+    (Invoke-WebRequest -Uri http://localhost:8080/health -UseBasicParsing).StatusCode   # => 200
+
+macOS / Linux:
+
     curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8081/health   # => 503
+    curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/health   # => 200
 
-    # 4. Bring the broker back (any platform)
+Step 4 — Bring the broker back (same on all platforms):
+
     docker compose start rabbitmq
 
-    # 5. Wait ~15 seconds (the outbox dispatcher loop runs every 5 seconds)
+Step 5 — Wait ~15 seconds (the outbox dispatcher loop runs every 5 seconds):
 
-    # 6. Verify: the Survivor event REACHED the listener via RabbitMQ (any platform)
+Windows (PowerShell):
+
+    Start-Sleep -Seconds 15
+
+macOS / Linux:
+
+    sleep 15
+
+Step 6 — Verify: the Survivor event REACHED the listener via RabbitMQ:
+
+Windows (PowerShell):
+
+    docker compose logs listener | Select-String "Survivor"
+    # => "RabbitMQ task event received: Created ... Survivor ..."
+
+macOS / Linux:
+
     docker compose logs listener | grep "Survivor"
     # => "RabbitMQ task event received: Created ... Survivor ..."
 
@@ -149,43 +181,78 @@ physically impossible — the row lives in PostgreSQL until delivery is confirme
 
 Inspect the outbox manually (optional; all messages should already be delivered):
 
-    # expected: 0 undelivered messages after TC-7 step 5 (any platform)
-    docker compose exec -T postgres psql -U postgres -d tasks -t -A -c \
+Windows (PowerShell):
+
+    docker compose exec -T postgres psql -U postgres -d tasks -t -A -c 'SELECT count(*) FROM "OutboxMessages" WHERE "DeliveredAt" IS NULL;'
+
+macOS / Linux:
+
+    docker compose exec -T postgres psql -U postgres -d tasks -t -A -c \\
       'SELECT count(*) FROM "OutboxMessages" WHERE "DeliveredAt" IS NULL;'
+
+Expected: `0` (all delivered after step 5).
 
 ## TC-8. Listener degradation: the task is created, the sync call does not break the operation
 
 Kill the listener, create a task — the API must respond 201 (the event goes to the outbox,
 the sync call will retry in the background and fail without affecting the request).
 
-    # 1. Kill the listener (any platform)
+Step 1 — Kill the listener (same on all platforms):
+
     docker compose stop listener
 
-    # 2. Create a task — expect 201 and a fast response (under 1 second)
-    #
-    # Windows (PowerShell):
+Step 2 — Create a task — expect 201 and a fast response (under 1 second):
+
+Windows (PowerShell):
+
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
+    $t = Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
       -ContentType "application/json" `
       -Body '{"title":"Listener down","description":"Sync notify must not break the request"}'
     $sw.Stop(); $sw.ElapsedMilliseconds   # the sync channel goes to the background; the response does not wait for it
-    #
-    # macOS / Linux (time prints elapsed ms):
+    $t
+
+macOS / Linux:
+
     time curl -s -X POST http://localhost:8080/api/tasks \
       -H "Content-Type: application/json" \
       -d '{"title":"Listener down","description":"Sync notify must not break the request"}'
 
-    # 3. API health is unaffected by the listener
+Step 3 — API health is unaffected by the listener:
+
+Windows (PowerShell):
+
+    (Invoke-WebRequest -Uri http://localhost:8080/health -UseBasicParsing).StatusCode   # => 200
+
+macOS / Linux:
+
     curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/health   # => 200
 
-    # 4. Bring the listener back — the RabbitMQ channel redelivers the event (any platform)
+Step 4 — Bring the listener back — the RabbitMQ channel redelivers the event:
+
     docker compose start listener
-    sleep 15   # (Windows: Start-Sleep -Seconds 15)
+
+Windows (PowerShell):
+
+    Start-Sleep -Seconds 15
+    docker compose logs listener | Select-String "Listener down"
+    # => "RabbitMQ task event received: Created ... Listener down ..."
+
+macOS / Linux:
+
+    sleep 15
     docker compose logs listener | grep "Listener down"
     # => "RabbitMQ task event received: Created ... Listener down ..."
 
-    # 5. The API log will contain a warning about the failed sync notification —
-    #    this is expected and marked as non-critical (any platform):
+Step 5 — The API log will contain a warning about the failed sync notification —
+this is expected and marked as non-critical:
+
+Windows (PowerShell):
+
+    docker compose logs api | Select-String "Sync listener notification failed"
+
+macOS / Linux:
+
     docker compose logs api | grep "Sync listener notification failed"
 
 ## TC-9. CONCURRENCY: a lost delete race returns 404, never 500
