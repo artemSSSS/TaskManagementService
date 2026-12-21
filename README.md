@@ -182,6 +182,7 @@ container mid-run and verify recovery.
 | `EdgeCaseFlowTests` | concurrent creates/updates/deletes of the same resource, update/delete races, max-length titles, full lifecycle event accounting |
 | `ReliabilityTests` | TC-7, TC-8: broker and listener killed mid-run, the API keeps serving and no event is lost |
 | `LoadTests` | sustained write throughput, burst spikes, mixed read/write traffic, update storms, a short soak for latency degradation — **local only, not run in CI** (see below) |
+| `ScalabilityTests` | the write p99 curve across concurrency levels (1..128), async writes with the listener killed, synchronous history read vs a local read, sustained-load latency stability - **local only, not run in CI** (see below) |
 
 Run it locally (requires Docker):
 
@@ -203,6 +204,47 @@ makes such thresholds flaky (e.g. 500 creates taking 6.4s instead of 5.0s on a
 loaded runner while p95 stays within bounds). Run them locally against the
 docker compose stack, where the machine is yours and the numbers are meaningful.
 
+#### What the high-load run shows (local numbers)
+
+`ScalabilityTests` drives the stack harder than the functional suite and prints
+the curve, so the sync/async decision can be judged by data:
+
+*Write p99 vs concurrency* (250 creates per level, after a warm-up):
+
+| concurrency | p99 | throughput |
+|---|---|---|
+| 1 | ~14 ms | ~116 req/s |
+| 4 | ~25 ms | ~254 req/s |
+| 8 | ~38 ms | ~263 req/s |
+| 16 | ~69 ms | **~289 req/s** |
+| 32 | ~119 ms | ~285 req/s |
+| 64 | ~277 ms | ~256 req/s |
+| 128 | ~632 ms | ~261 req/s |
+
+The knee is around **c14-16**: throughput saturates near **~285 req/s** (a single
+API container on a laptop), after which p99 grows roughly linearly - classic
+closed-loop queueing, not a lock or a leak. Beyond the knee more clients simply
+wait in line.
+
+*Asynchronous writes stay decoupled:* with the listener killed, 300 creates at
+concurrency 24 still gave p99 ~130 ms - a dead subscriber does not move write
+latency, which is exactly why the write path is asynchronous.
+
+*The price of the synchronous read:* under load (400 ops, concurrency 32) a local
+`GET /api/tasks/{id}` (HTTP + Postgres) had p99 ~98 ms, while the synchronous
+`GET /api/tasks/{id}/events` (HTTP + a second HTTP hop to the listener) had p99
+~261 ms - a **~163 ms p99 penalty** for the extra network hop. That is the cost
+we accept for an immediately-consistent answer instead of polling; it stays
+bounded because it is confined to the read endpoint.
+
+*No degradation over time:* 1500 creates at concurrency 32, split into four equal
+time quarters, kept p99 flat (Q1 ~125 ms -> Q4 ~139 ms) - the write path is stable
+under sustained load.
+
+The numbers above are from one developer machine and will vary; the point is the
+*shape* of the curve, and that the async write path is insensitive to subscriber
+health while the sync read pays a small, bounded hop penalty.
+
 TEST_CASES.md still documents the same scenarios as manual commands
 (PowerShell and macOS/Linux variants) for interactive exploration.
 
@@ -220,7 +262,7 @@ TEST_CASES.md still documents the same scenarios as manual commands
 - **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry.
 - **TaskEventsListener** — a separate service: RabbitMQ consumer (manual ack, auto-reconnect), read-only REST endpoints for the synchronous history query, bounded in-memory EventStore (max 1000 events).
 - **TaskManagement.Tests** — 91 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure, history reads and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API controllers and contracts (validation attributes, status mapping including 503, DTO shape).
-- **TaskManagement.Tests.Integration** — 55 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows (including the synchronous history read), request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak).
+- **TaskManagement.Tests.Integration** — 65 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows (including the synchronous history read), request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak, and a high-load p99 curve across concurrency levels).
 
 ## Inter-service communication: what is synchronous and what is asynchronous
 

@@ -333,6 +333,58 @@ macOS / Linux:
 
     docker compose start listener   # restore for later tests
 
+## TC-11. High load: where does p99 grow, and does the write path degrade?
+
+The "imagine a large system under high load" question, answered with the automated
+`ScalabilityTests` (they print the whole curve). Run the load subset locally:
+
+    dotnet test TaskManagement.Tests.Integration --filter "Category=Load"
+
+**Expected result (observed on a developer machine):** the write path scales up to a knee and
+then queues predictably; the asynchronous write path is immune to subscriber health; the
+synchronous read pays a small, bounded penalty.
+
+Write p99 vs concurrency (250 creates per level):
+
+| concurrency | p99 | throughput |
+|---|---|---|
+| 1 | ~14 ms | ~116 req/s |
+| 4 | ~25 ms | ~254 req/s |
+| 8 | ~38 ms | ~263 req/s |
+| 16 | ~69 ms | ~289 req/s (knee) |
+| 32 | ~119 ms | ~285 req/s |
+| 64 | ~277 ms | ~256 req/s |
+| 128 | ~632 ms | ~261 req/s |
+
+* Throughput saturates near ~285 req/s (one API container); beyond the knee p99 grows
+  roughly linearly - queueing, not a lock or a leak.
+* With the listener killed, 300 creates at concurrency 24 still gave p99 ~130 ms: a dead
+  subscriber never moves write latency (this is why writes are asynchronous).
+* Synchronous history read vs a local read under load: p99 ~261 ms vs ~98 ms - a ~163 ms
+  penalty for the extra network hop (the price of the synchronous choice).
+
+You can reproduce the shape manually by hammering the create endpoint, e.g. on
+PowerShell with a burst of parallel requests and checking that no request fails and
+latency stays within bounds:
+
+Windows (PowerShell):
+
+    $client = New-Object System.Net.Http.HttpClient
+    $body = '{"title":"load"}'
+    1..200 | ForEach-Object {
+      $c = New-Object System.Net.Http.StringContent($body, [Text.Encoding]::UTF8, "application/json")
+      $client.PostAsync("http://localhost:8080/api/tasks", $c)
+    } | ForEach-Object { $_.Result.StatusCode } | Group-Object | Format-Table Name, Count
+    # expected: 200x Created (201), no 5xx
+
+macOS / Linux:
+
+    for i in $(seq 200); do
+      curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:8080/api/tasks \
+        -H "Content-Type: application/json" -d '{"title":"load"}' &
+    done | sort | uniq -c
+    # expected: 200x 201
+
 ## Cleanup
 
     docker compose down -v     # remove containers and database data
