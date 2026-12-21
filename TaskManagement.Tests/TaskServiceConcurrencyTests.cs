@@ -130,11 +130,13 @@ public sealed class TaskServiceConcurrencyTests
             }
         }
 
-        public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct)
+        public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct)
         {
             lock (_lock)
             {
-                return Task.FromResult<IReadOnlyList<TaskItem>>(_items.ToList());
+                var ordered = _items.OrderBy(x => x.CreatedAt).ToList();
+                return Task.FromResult(new PagedResult<TaskItem>(
+                    ordered.Skip(offset).Take(limit).ToList(), ordered.Count));
             }
         }
 

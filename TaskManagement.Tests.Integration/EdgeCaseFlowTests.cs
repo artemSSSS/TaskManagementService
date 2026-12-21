@@ -178,16 +178,13 @@ public sealed class EdgeCaseFlowTests
         var created = await Task.WhenAll(Enumerable.Range(0, 30)
             .Select(i => Http.CreateTaskAsync(_stack.Api, $"bulk-{i}")));
 
-        var response = await _stack.Api.GetAsync("/api/tasks");
-        response.EnsureSuccessStatusCode();
+        // a page large enough to hold them all
+        var page = await Http.GetPageAsync(_stack.Api, offset: 0, limit: 200);
 
-        var all = JsonSerializer.Deserialize<List<TaskDto>>(
-            await response.Content.ReadAsStringAsync(),
-            new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
-
+        Assert.True(page.Total >= created.Length);
         foreach (var t in created)
         {
-            Assert.Contains(all, x => x.Id == t.Id);
+            Assert.Contains(page.Items, x => x.Id == t.Id);
         }
     }
 

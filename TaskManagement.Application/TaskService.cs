@@ -31,8 +31,16 @@ public sealed class TaskService : ITaskService
         _logger = logger;
     }
 
-    public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) =>
-        _repository.GetAllAsync(ct);
+    public async Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct)
+    {
+        // Defensive clamping: a client must not be able to request an unbounded
+        // read (a full-table scan + full materialization does not scale).
+        if (offset < 0) offset = 0;
+        if (limit <= 0) limit = ITaskService.DefaultPageSize;
+        if (limit > ITaskService.MaxPageSize) limit = ITaskService.MaxPageSize;
+
+        return await _repository.GetPageAsync(offset, limit, ct);
+    }
 
     public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) =>
         _repository.GetByIdAsync(id, ct);

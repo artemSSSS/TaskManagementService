@@ -72,6 +72,19 @@ internal static class Http
         }
     }
 
+    /// <summary>GETs one page of tasks and deserializes the paged response.</summary>
+    public static async Task<PagedTasksDto> GetPageAsync(HttpClient api, int? offset = null, int? limit = null)
+    {
+        var query = new List<string>();
+        if (offset is not null) query.Add($"offset={offset}");
+        if (limit is not null) query.Add($"limit={limit}");
+        var path = query.Count == 0 ? "/api/tasks" : "/api/tasks?" + string.Join('&', query);
+
+        var response = await api.GetAsync(path);
+        response.EnsureSuccessStatusCode();
+        return Deserialize<PagedTasksDto>(response);
+    }
+
     /// <summary>GETs all events stored by the listener.</summary>
     public static async Task<List<EventDto>> GetListenerEventsAsync(HttpClient listener)
     {

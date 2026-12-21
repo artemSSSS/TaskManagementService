@@ -78,6 +78,8 @@ namespace TaskManagement.Infrastructure.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("CreatedAt");
+
                     b.ToTable("Tasks", (string)null);
                 });
 #pragma warning restore 612, 618

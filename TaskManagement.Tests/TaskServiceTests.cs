@@ -13,8 +13,12 @@ public class FakeRepository : ITaskRepository
     public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) =>
         Task.FromResult(Items.FirstOrDefault(x => x.Id == id));
 
-    public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) =>
-        Task.FromResult<IReadOnlyList<TaskItem>>(Items);
+    public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct)
+    {
+        var ordered = Items.OrderBy(x => x.CreatedAt).ToList();
+        return Task.FromResult(new PagedResult<TaskItem>(
+            ordered.Skip(offset).Take(limit).ToList(), ordered.Count));
+    }
 
     public Task AddAsync(TaskItem task, CancellationToken ct)
     {

@@ -54,15 +54,27 @@ macOS / Linux (bash, zsh):
       -d '{"title":"Buy milk","description":"Test case 1"}')
     echo "$t"
 
-### List all tasks
+### List tasks (paged)
+
+The list is paged so a large table is never returned (or sorted) in one request.
+Tasks are ordered newest-first (by `CreatedAt`, tie-broken by `Id` for a stable page
+boundary). The response is an envelope with the page items plus the total and the
+applied `offset`/`limit`:
+
+    { "items": [ ... ], "total": 1234, "offset": 0, "limit": 50 }
+
+`limit` defaults to 50 and is clamped to 200; `offset` is clamped to `>= 0`.
+Both are optional query parameters.
 
 Windows (PowerShell):
 
     Invoke-RestMethod http://localhost:8080/api/tasks
+    Invoke-RestMethod "http://localhost:8080/api/tasks?offset=50&limit=50"
 
 macOS / Linux:
 
     curl -s http://localhost:8080/api/tasks
+    curl -s "http://localhost:8080/api/tasks?offset=50&limit=50"
 
 ### Get a single task
 
@@ -157,11 +169,12 @@ Run a single test group:
 | `TaskServiceEdgeCaseTests` | missing-entity paths, repeated deletes, exact max-length and unicode titles, idempotent updates, event payload matches state at commit time, cancelled tokens |
 | `TaskServiceConcurrencyTests` | parallel creates/updates/deletes: no lost outbox messages, last-write-wins, exactly one delete winner, no deadlock with a slow publisher |
 | `TaskServiceConflictTests` | a lost database race becomes "not found" instead of an exception, and emits no event for the operation that was rolled back |
-| `TaskControllerTests` | HTTP status mapping: 201/200/204/400/404, 503 when the listener is unavailable, response shape |
+| `TaskControllerTests` | HTTP status mapping: 201/200/204/400/404, 503 when the listener is unavailable, 404 vs 200-empty for history, pagination clamping (limit to 200, negative offset to 0), response shape |
 | `OutboxDispatcherTests` | delivery and marking, return to the queue on publish failure, broken payload doesn't block the loop, empty queue |
 | `OutboxDispatcherEdgeCaseTests` | batching, broker errors, cancellation, malformed payloads, repository failures |
 | `EventSerializationTests` | lossless round-trip of the event payload (all event types and statuses) |
 | `EventStoreTests` / `EventStoreEdgeCaseTests` | 1000-event limit with exact eviction of the oldest, snapshot semantics, concurrent readers and writers, field fidelity |
+| `EventStoreIdempotencyTests` | at-least-once dedup keyed on `EventId`: a redelivery is rejected and not stored twice, distinct events of the same task are both kept, a rejected duplicate consumes no capacity, eviction forgets an id |
 | `TaskItemDomainTests` | stable numeric status values and the wire contract of the event payload (property names, unknown-field tolerance) |
 | `ContractValidationTests` | `[Required]`/`[StringLength]` present on contracts, nullable status for partial update, `TaskResponse` mapping |
 | `TaskServiceLoggingTests` | an error with the outbox-retry hint on a failed publish; no errors on the happy path; a history-read failure propagates (no misleading success log) |
@@ -178,6 +191,9 @@ container mid-run and verify recovery.
 | Test file | What it verifies |
 |---|---|
 | `CrudFlowTests` | TC-1..TC-6 and TC-10 through real HTTP: create, validate, list, update, delete, event trail, synchronous history read |
+| `PaginationTests` | TC-12: paged list envelope and `total`, offset advancing without overlap/gaps, `limit` clamped to 200, negative offset clamped to 0, default limit 50, ordering by `CreatedAt`, malformed param -> 400 |
+| `HistoryEndpointTests` | TC-13: synchronous history read, 404 for a non-existent or deleted task, 200 with events for an existing one |
+| `RedeliveryTests` | TC-14: a redelivered event (same `EventId`) published straight to the broker is stored once; distinct events of the same task are both kept; a redelivery burst collapses to one |
 | `ValidationTests` | malformed JSON, missing/empty/oversized fields, wrong content type, unknown routes and methods, bad ids, boundary lengths |
 | `EdgeCaseFlowTests` | concurrent creates/updates/deletes of the same resource, update/delete races, max-length titles, full lifecycle event accounting |
 | `ReliabilityTests` | TC-7, TC-8: broker and listener killed mid-run, the API keeps serving and no event is lost |
@@ -256,13 +272,13 @@ TEST_CASES.md still documents the same scenarios as manual commands
 
 ## Architecture
 
-- **TaskManagement.Domain** — pure entities: `TaskItem`, `OutboxMessage`, `TaskChangedEvent`. Depends on nothing.
-- **TaskManagement.Application** — repository interfaces, `TaskService` business logic, background `OutboxDispatcher` (guaranteed delivery), the `ITaskEventQueryClient` port for synchronous history reads. Depends only on Domain + DI/Logging abstractions.
-- **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository`, `EfOutboxRepository` with `FOR UPDATE SKIP LOCKED`), reliable `RabbitMqPublisher`, HTTP client `ListenerEventClient` (read-only, synchronous), EF migrations.
+- **TaskManagement.Domain** — pure entities: `TaskItem`, `OutboxMessage`, `TaskChangedEvent` (each event carries a unique `EventId`, the idempotency key). Depends on nothing.
+- **TaskManagement.Application** — repository interfaces, `TaskService` business logic, background `OutboxDispatcher` (guaranteed delivery), the `ITaskEventQueryClient` port for synchronous history reads, `PagedResult<T>` for paginated reads. Depends only on Domain + DI/Logging abstractions.
+- **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository` with a paged query, `EfOutboxRepository` with `FOR UPDATE SKIP LOCKED`), reliable `RabbitMqPublisher` (sets `MessageId = EventId`), HTTP client `ListenerEventClient` (read-only, synchronous), EF migrations (including an index on `Tasks.CreatedAt` for the ordered paged list).
 - **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry.
-- **TaskEventsListener** — a separate service: RabbitMQ consumer (manual ack, auto-reconnect), read-only REST endpoints for the synchronous history query, bounded in-memory EventStore (max 1000 events).
-- **TaskManagement.Tests** — 91 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure, history reads and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API controllers and contracts (validation attributes, status mapping including 503, DTO shape).
-- **TaskManagement.Tests.Integration** — 65 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows (including the synchronous history read), request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak, and a high-load p99 curve across concurrency levels).
+- **TaskEventsListener** — a separate service: RabbitMQ consumer (manual ack, auto-reconnect, **idempotent** — deduplicates redeliveries by `EventId`), read-only REST endpoints for the synchronous history query, bounded in-memory EventStore (max 1000 events).
+- **TaskManagement.Tests** — 101 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure, history reads and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound, thread safety, idempotent dedup), API controllers and contracts (validation attributes, status mapping including 503/404, pagination clamping, DTO shape).
+- **TaskManagement.Tests.Integration** — 80 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows (including the synchronous history read), pagination, redelivery/idempotency (events published straight to the broker), request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak, and a high-load p99 curve across concurrency levels).
 
 ## Inter-service communication: what is synchronous and what is asynchronous
 
@@ -283,8 +299,9 @@ on the slowest subscriber and would turn a subscriber outage into a user-visible
 The outbox + publisher-confirms path gives **at-least-once** delivery with retries instead.
 
 *What we sacrifice:* **eventual consistency.** The listener may lag behind the write by a few
-seconds (until the dispatcher runs) and, on redelivery, may receive a duplicate — so consumers
-must be idempotent. In exchange, the write path stays fast and is immune to listener outages.
+seconds (until the dispatcher runs) and, on redelivery, may receive a duplicate — which is why the
+consumer is idempotent (it deduplicates a redelivery by the event's `EventId`). In exchange, the
+write path stays fast and is immune to listener outages.
 
 ### Synchronous — task *history* reads (read path)
 
@@ -320,21 +337,29 @@ In short: **fire-and-forget writes are asynchronous (decoupled, eventual, at-lea
    on every publish. Connect/handshake attempts are explicitly bounded (`RequestedConnectionTimeout`,
    `HandshakeContinuationTimeout`), so a dead broker fails fast instead of inheriting the OS TCP
    timeout (tens of seconds) and stalling the request.
-5. **Consumer with manual ack.** A message is acknowledged only after successful processing;
-   on failure — nack + requeue. The consumer loop automatically reconnects to the broker.
-6. **Writes are decoupled from subscribers, and the fast path is bounded.** Task changes never wait
+5. **Consumer with manual ack, and idempotent.** A message is acknowledged only after successful
+   processing; on failure — nack + requeue; the consumer loop automatically reconnects to the
+   broker. Because delivery is at-least-once, a message can be redelivered (a requeue after a lost
+   ack, or an outbox retry whose confirmation was lost) — so the consumer is **idempotent**: every
+   event carries a unique `EventId` (used as the AMQP `MessageId`), and the listener ignores a
+   redelivery it has already recorded. The dedup window equals the bounded EventStore capacity.
+6. **Bounded list reads.** `GET /api/tasks` is paged (`offset`/`limit`, default 50, max 200) and
+   ordered newest-first by `CreatedAt` (tie-broken by `Id` so a page boundary is stable) — the
+   `CreatedAt` column is indexed, so a growing table is never fully loaded or sorted on every
+   request, and a client cannot ask for an unbounded page.
+7. **Writes are decoupled from subscribers, and the fast path is bounded.** Task changes never wait
    for the listener: the event is persisted in the outbox and published in the background. The
    in-request publish is strictly best-effort — it acquires the publisher lock with a short timeout
    (500 ms), so a request never queues behind the background dispatcher retrying against a dead
    broker; on contention the event is simply delivered by the outbox dispatcher. With the listener
    or the broker down the API still answers quickly and nothing is lost (see the next section for
    why writes are asynchronous and reads are not).
-7. **Delivery failure doesn't affect the business operation.** If RabbitMQ or the listener is
+8. **Delivery failure doesn't affect the business operation.** If RabbitMQ or the listener is
    unavailable, the user request still completes successfully — the event just waits its turn in the outbox.
-8. **EF migrations instead of EnsureCreated.** The DB schema is versioned (`Database.Migrate()` at startup).
-9. **Healthchecks** at `/health`: the API checks PostgreSQL availability, the listener — RabbitMQ state.
-10. **Observability**: structured logging in both services, OpenTelemetry traces with service names.
-11. **Concurrency conflicts are business outcomes, not server errors.** When two requests race
+9. **EF migrations instead of EnsureCreated.** The DB schema is versioned (`Database.Migrate()` at startup).
+10. **Healthchecks** at `/health`: the API checks PostgreSQL availability, the listener — RabbitMQ state.
+11. **Observability**: structured logging in both services, OpenTelemetry traces with service names.
+12. **Concurrency conflicts are business outcomes, not server errors.** When two requests race
     for the same task (two deletes, or an update against a delete), the loser's write affects zero
     rows. EF Core's `DbUpdateConcurrencyException` is translated by the repository into the
     application-level `TaskConflictException`, the change tracker is cleared so no orphan outbox row
@@ -349,20 +374,49 @@ In short: **fire-and-forget writes are asynchronous (decoupled, eventual, at-lea
 | 2. Guaranteed delivery (at-least-once) | `OutboxDispatcherTests` | TC-7, TC-8 |
 | 3. No duplicates with a healthy broker | `OutboxDispatcherTests` | TC-5 |
 | 4. Resilient RabbitMQ client | — | TC-7 |
-| 5. Consumer with manual ack / reconnect | — | TC-7, TC-8 |
-| 6. Writes decoupled from subscribers (async) | `TaskServiceTests` | TC-8 |
-| 7. Delivery failure doesn't affect the operation | `TaskServiceTests` | TC-7, TC-8 |
-| 8. EF migrations | — | TC-1 (startup with a clean DB) |
-| 9. Healthchecks | — | all TCs |
-| 10. Observability | — | container logs |
-| 11. Concurrency conflicts are 404, not 500 | `TaskServiceConflictTests`, `TaskServiceConcurrencyTests` | TC-9, `EdgeCaseFlowTests` |
-| 12. Sync history read returns 503 when the listener is down | `TaskControllerTests`, `TaskServiceLoggingTests` | TC-10 |
+| 5. Idempotent consumer (manual ack / reconnect) | `EventStoreIdempotencyTests` | TC-7, TC-8, TC-14 |
+| 6. Paged, indexed list reads | `TaskControllerTests` | TC-12, `PaginationTests` |
+| 7. Writes decoupled from subscribers (async) | `TaskServiceTests` | TC-8 |
+| 8. Delivery failure doesn't affect the operation | `TaskServiceTests` | TC-7, TC-8 |
+| 9. EF migrations | — | TC-1 (startup with a clean DB) |
+| 10. Healthchecks | — | all TCs |
+| 11. Observability | — | container logs |
+| 12. Concurrency conflicts are 404, not 500 | `TaskServiceConflictTests`, `TaskServiceConcurrencyTests` | TC-9, `EdgeCaseFlowTests` |
+| 13. Sync history read returns 503 when the listener is down | `TaskControllerTests`, `TaskServiceLoggingTests` | TC-10, TC-13 |
 
 Items marked "—" in the unit-test column cannot be verified without a real
 PostgreSQL/RabbitMQ (would require Testcontainers): there, the actual behavior of
 `FOR UPDATE SKIP LOCKED` under contention, publisher confirms and manual ack is verified.
 They are confirmed by the integration tests Tc7 and Tc8, which run against real
 docker compose services both locally and in CI.
+
+## Known limitations & next steps
+
+These are conscious trade-offs for a self-contained test assignment, kept visible rather
+than hidden. None affect the tested scenarios; each names the change that would harden it.
+
+1. **The listener's event store is in-memory (max 1000 events).** It is a bounded cache, not
+   a durable log: a listener restart loses everything, and the oldest events are evicted under
+   load. This is why the store is sized and why the dedup window equals its capacity. Harden by
+   persisting events (its own PostgreSQL table or a durable log) and deriving `GetByTaskId`
+   from that store; the dedup key (`EventId`) and the read API stay the same.
+2. **A crash between the outbox commit and the publish leaves a message stuck.** In the fast
+   path the row is persisted with `DeliveredAt` set *before* contacting the broker; if the
+   process dies in that window the event is not published and the dispatcher will not retry it.
+   This is the classic at-most-once window inside an at-least-once system. Harden with a lease:
+   leave `DeliveredAt` null on write and have the dispatcher claim rows older than a few seconds
+   (`SKIP LOCKED`), or add a `DispatchedAt` in-flight column reconciled on startup.
+3. **Retries are fixed-interval, without backoff or a dead-letter queue.** The dispatcher re-tries
+   every 5 s; a poison message (one that always fails to publish) is retried forever. `EventId`
+   dedup makes delivery safe, but a poison message is never parked. Harden with exponential
+   backoff plus a max-attempts counter and a dead-letter queue.
+4. **No authentication, rate limiting or CORS.** The API is unguarded — fine for a local demo,
+   not for production. The outbound listener call is hardened (resilience handler); the inbound
+   edge is not.
+5. **`offset`/`limit` paging is the simple choice.** It is unbounded in `offset` (a very deep page
+   still scans) and, under concurrent writes, a page boundary can shift. A keyset/cursor API
+   (`WHERE (CreatedAt, Id) < (@ts, @id)`) would be stable and cheaper at scale; the indexed
+   `(CreatedAt, Id)` order is already the right foundation for it.
 
 ## Run locally without Docker
 

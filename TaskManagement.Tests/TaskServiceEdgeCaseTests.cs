@@ -198,14 +198,15 @@ public sealed class TaskServiceEdgeCaseTests
     }
 
     [Fact]
-    public async Task GetAll_WhenRepositoryEmpty_ReturnsEmptyList_NotNull()
+    public async Task GetPage_WhenRepositoryEmpty_ReturnsEmptyPage_NotNull()
     {
         var (service, _, _, _) = CreateAll();
 
-        var result = await service.GetAllAsync(CancellationToken.None);
+        var result = await service.GetPageAsync(0, ITaskService.DefaultPageSize, CancellationToken.None);
 
         Assert.NotNull(result);
-        Assert.Empty(result);
+        Assert.Empty(result.Items);
+        Assert.Equal(0, result.Total);
     }
 
     [Fact]

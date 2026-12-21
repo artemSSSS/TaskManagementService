@@ -22,6 +22,10 @@ public sealed class TasksControllerTests
         public IReadOnlyList<TaskChangedEvent> History { get; set; } = Array.Empty<TaskChangedEvent>();
         public Exception? ThrowOnHistory { get; set; }
 
+        /// <summary>The offset/limit the controller actually asked for (clamped values).</summary>
+        public int? RequestedOffset { get; private set; }
+        public int? RequestedLimit { get; private set; }
+
         public Task<TaskItem> CreateAsync(string title, string? description, CancellationToken ct) =>
             throw new NotSupportedException();
 
@@ -35,8 +39,14 @@ public sealed class TasksControllerTests
         public Task<bool> DeleteAsync(Guid id, CancellationToken ct) =>
             Task.FromResult(DeleteResult);
 
-        public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) =>
-            Task.FromResult(Tasks);
+        public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct)
+        {
+            RequestedOffset = offset;
+            RequestedLimit = limit;
+            var ordered = Tasks.OrderBy(x => x.CreatedAt).ToList();
+            return Task.FromResult(new PagedResult<TaskItem>(
+                ordered.Skip(offset).Take(limit).ToList(), ordered.Count));
+        }
 
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) =>
             Task.FromResult(TaskToReturn);
@@ -51,31 +61,65 @@ public sealed class TasksControllerTests
     private static TasksController CreateController(StubTaskService service) =>
         new(service);
 
-    // ---------- GetAll ----------
+    // ---------- GetPage ----------
 
     [Fact]
-    public async Task GetAll_Returns200_WithMappedTasks()
+    public async Task GetPage_Returns200_WithMappedTasks_AndMetadata()
     {
         var task = MakeTask("T1");
         var controller = CreateController(new StubTaskService { Tasks = new[] { task } });
 
-        var result = await controller.GetAll(CancellationToken.None);
+        var result = await controller.GetPage(CancellationToken.None);
 
         var ok = Assert.IsType<OkObjectResult>(result.Result);
-        var list = Assert.IsAssignableFrom<IEnumerable<TaskResponse>>(ok.Value);
-        Assert.Single(list);
-        Assert.Equal("T1", list.Single().Title);
+        var page = Assert.IsType<PagedTasksResponse>(ok.Value);
+        Assert.Single(page.Items);
+        Assert.Equal("T1", page.Items.Single().Title);
+        Assert.Equal(1, page.Total);
+        Assert.Equal(0, page.Offset);
+        Assert.Equal(ITaskService.DefaultPageSize, page.Limit);
     }
 
     [Fact]
-    public async Task GetAll_Empty_Returns200_WithEmptyList()
+    public async Task GetPage_Empty_Returns200_WithEmptyList()
     {
         var controller = CreateController(new StubTaskService());
 
-        var result = await controller.GetAll(CancellationToken.None);
+        var result = await controller.GetPage(CancellationToken.None);
 
         var ok = Assert.IsType<OkObjectResult>(result.Result);
-        Assert.Empty(Assert.IsAssignableFrom<IEnumerable<TaskResponse>>(ok.Value));
+        var page = Assert.IsType<PagedTasksResponse>(ok.Value);
+        Assert.Empty(page.Items);
+        Assert.Equal(0, page.Total);
+    }
+
+    [Fact]
+    public async Task GetPage_ClampsLimit_ToMax()
+    {
+        // a client cannot request an unbounded read: the limit is clamped
+        var service = new StubTaskService();
+        var controller = CreateController(service);
+
+        var result = await controller.GetPage(CancellationToken.None, offset: 0, limit: 100_000);
+
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        var page = Assert.IsType<PagedTasksResponse>(ok.Value);
+        Assert.Equal(ITaskService.MaxPageSize, page.Limit);
+        Assert.Equal(ITaskService.MaxPageSize, service.RequestedLimit);
+    }
+
+    [Fact]
+    public async Task GetPage_NegativeOffset_IsClampedToZero()
+    {
+        var service = new StubTaskService();
+        var controller = CreateController(service);
+
+        var result = await controller.GetPage(CancellationToken.None, offset: -5, limit: 10);
+
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        var page = Assert.IsType<PagedTasksResponse>(ok.Value);
+        Assert.Equal(0, page.Offset);
+        Assert.Equal(0, service.RequestedOffset);
     }
 
     // ---------- GetById ----------
@@ -192,6 +236,7 @@ public sealed class TasksControllerTests
         var taskId = Guid.NewGuid();
         var service = new StubTaskService
         {
+            TaskToReturn = MakeTask("T"),
             History = new[]
             {
                 new TaskChangedEvent(taskId, "Created", "T", UserTaskStatus.New, DateTime.UtcNow),
@@ -210,14 +255,27 @@ public sealed class TasksControllerTests
     }
 
     [Fact]
-    public async Task GetHistory_Empty_Returns200_WithEmptyList()
+    public async Task GetHistory_ExistingTaskWithoutEvents_Returns200_WithEmptyList()
     {
-        var controller = CreateController(new StubTaskService());
+        // the task exists but has no events yet: an empty list is a valid answer
+        var service = new StubTaskService { TaskToReturn = MakeTask("no events") };
+        var controller = CreateController(service);
 
         var result = await controller.GetHistory(Guid.NewGuid(), CancellationToken.None);
 
         var ok = Assert.IsType<OkObjectResult>(result.Result);
         Assert.Empty(Assert.IsAssignableFrom<IEnumerable<TaskEventResponse>>(ok.Value));
+    }
+
+    [Fact]
+    public async Task GetHistory_NonExistingTask_Returns404()
+    {
+        // a typo in the id must be distinguishable from a task with no history
+        var controller = CreateController(new StubTaskService { TaskToReturn = null });
+
+        var result = await controller.GetHistory(Guid.NewGuid(), CancellationToken.None);
+
+        Assert.IsType<NotFoundResult>(result.Result);
     }
 
     [Fact]
@@ -227,6 +285,7 @@ public sealed class TasksControllerTests
         // the listener is down rather than getting a misleading empty list
         var service = new StubTaskService
         {
+            TaskToReturn = MakeTask("T"),
             ThrowOnHistory = new ListenerUnavailableException("listener down")
         };
         var controller = CreateController(service);
@@ -268,7 +327,8 @@ public sealed class TasksControllerTests
             throw new NotSupportedException();
 
         public Task<bool> DeleteAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct) =>
+            throw new NotSupportedException();
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct) =>
             throw new NotSupportedException();
@@ -296,7 +356,8 @@ public sealed class TasksControllerTests
             throw new NotSupportedException();
 
         public Task<bool> DeleteAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
-        public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) => throw new NotSupportedException();
+        public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct) =>
+            throw new NotSupportedException();
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct) =>
             throw new NotSupportedException();

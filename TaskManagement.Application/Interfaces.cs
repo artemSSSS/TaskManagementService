@@ -2,14 +2,22 @@ using TaskManagement.Domain;
 
 namespace TaskManagement.Application;
 
+/// <summary>
+/// A single page of results plus the total number of items, so a client can
+/// paginate without loading the whole table (unbounded reads do not scale).
+/// </summary>
+public sealed record PagedResult<T>(IReadOnlyList<T> Items, int Total);
+
 /// <summary>Task repository.</summary>
 public interface ITaskRepository
 {
     /// <summary>Finds a task by identifier, or null.</summary>
     Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct);
 
-    /// <summary>Returns all tasks.</summary>
-    Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct);
+    /// <summary>
+    /// Returns one page of tasks ordered by creation time, plus the total count.
+    /// </summary>
+    Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct);
 
     /// <summary>Adds a new task.</summary>
     Task AddAsync(TaskItem task, CancellationToken ct);
@@ -68,8 +76,18 @@ public interface ITaskEventQueryClient
 /// <summary>Task management business logic.</summary>
 public interface ITaskService
 {
-    /// <summary>Returns all tasks.</summary>
-    Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct);
+    /// <summary>Page size used when the caller does not specify a limit.</summary>
+    const int DefaultPageSize = 50;
+
+    /// <summary>Upper bound for the page size; larger values are clamped.</summary>
+    const int MaxPageSize = 200;
+
+    /// <summary>
+    /// Returns one page of tasks ordered by creation time, plus the total count.
+    /// The limit is clamped to <see cref="MaxPageSize"/> so a client cannot request
+    /// an unbounded read.
+    /// </summary>
+    Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct);
 
     /// <summary>Returns a task by identifier, or null.</summary>
     Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct);

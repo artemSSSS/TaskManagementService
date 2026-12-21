@@ -14,13 +14,27 @@ public sealed class TasksController : ControllerBase
 
     public TasksController(ITaskService taskService) => _taskService = taskService;
 
-    /// <summary>Returns the list of all tasks.</summary>
+    /// <summary>
+    /// Returns one page of tasks ordered by creation time.
+    /// The total count is returned so clients can paginate.
+    /// </summary>
     [HttpGet]
-    [ProducesResponseType(typeof(IEnumerable<TaskResponse>), StatusCodes.Status200OK)]
-    public async Task<ActionResult<IEnumerable<TaskResponse>>> GetAll(CancellationToken ct)
+    [ProducesResponseType(typeof(PagedTasksResponse), StatusCodes.Status200OK)]
+    public async Task<ActionResult<PagedTasksResponse>> GetPage(
+        CancellationToken ct,
+        [FromQuery] int offset = 0,
+        [FromQuery] int limit = ITaskService.DefaultPageSize)
     {
-        var tasks = await _taskService.GetAllAsync(ct);
-        return Ok(tasks.Select(TaskResponse.From));
+        // Normalise at the boundary so an unbounded or nonsensical request can never
+        // reach the data layer: the service receives safe values and the response
+        // echoes exactly what was applied.
+        var effectiveOffset = offset < 0 ? 0 : offset;
+        var effectiveLimit = limit <= 0 ? ITaskService.DefaultPageSize
+            : limit > ITaskService.MaxPageSize ? ITaskService.MaxPageSize : limit;
+
+        var page = await _taskService.GetPageAsync(effectiveOffset, effectiveLimit, ct);
+
+        return Ok(PagedTasksResponse.From(page, effectiveOffset, effectiveLimit));
     }
 
     /// <summary>Returns a task by identifier.</summary>
@@ -79,11 +93,18 @@ public sealed class TasksController : ControllerBase
     /// </summary>
     [HttpGet("{id:guid}/events")]
     [ProducesResponseType(typeof(IEnumerable<TaskEventResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status404NotFound)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<ActionResult<IEnumerable<TaskEventResponse>>> GetHistory(
         Guid id,
         CancellationToken ct)
     {
+        // Distinguish "task does not exist" (404) from "task exists but has no
+        // events yet" (200 with an empty list): otherwise a client cannot tell a
+        // typo in the id from a task that simply has no history.
+        var task = await _taskService.GetByIdAsync(id, ct);
+        if (task is null) return NotFound();
+
         try
         {
             var events = await _taskService.GetHistoryAsync(id, ct);

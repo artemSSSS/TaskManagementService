@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using TaskManagement.Application;
 using TaskManagement.Domain;
 
 namespace TaskManagement.Api.Contracts;
@@ -34,6 +35,21 @@ public sealed record TaskResponse(
     /// <summary>Maps the domain entity to the response DTO.</summary>
     public static TaskResponse From(TaskItem task) =>
         new(task.Id, task.Title, task.Description, task.Status, task.CreatedAt, task.UpdatedAt);
+}
+
+/// <summary>
+/// One page of tasks plus pagination metadata, so clients never have to fetch
+/// the whole collection at once.
+/// </summary>
+public sealed record PagedTasksResponse(
+    IReadOnlyList<TaskResponse> Items,
+    int Total,
+    int Offset,
+    int Limit)
+{
+    /// <summary>Builds the response, echoing back the effective offset/limit.</summary>
+    public static PagedTasksResponse From(PagedResult<TaskItem> page, int offset, int limit) =>
+        new(page.Items.Select(TaskResponse.From).ToList(), page.Total, offset, limit);
 }
 
 /// <summary>Task change event as exposed by the history endpoint.</summary>

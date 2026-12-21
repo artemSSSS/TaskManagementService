@@ -69,7 +69,9 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
             var body = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(evt));
             var props = channel.CreateBasicProperties();
             props.Persistent = true;
-            props.MessageId = evt.TaskId.ToString();
+            // Idempotency key: unique per event (TaskId repeats across a task's events),
+            // so an idempotent consumer can deduplicate a redelivery by this id.
+            props.MessageId = evt.EventId.ToString();
             props.Type = evt.EventType;
 
             channel.BasicPublish(

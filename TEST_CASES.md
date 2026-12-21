@@ -44,17 +44,20 @@ macOS / Linux:
       -H "Content-Type: application/json" -d '{"title":""}'
     # => 400
 
-## TC-3. Retrieving tasks
+## TC-3. Retrieving tasks (paged)
 
-**Expected result:** HTTP 200, an array containing the created task.
+**Expected result:** HTTP 200, a paged envelope `{ items, total, offset, limit }` where `items`
+contains the created task. The list is paged so a growing table is never returned in one request.
 
 Windows (PowerShell):
 
     Invoke-RestMethod http://localhost:8080/api/tasks
+    # { items = [...], total = N, offset = 0, limit = 50 }
 
 macOS / Linux:
 
     curl -s http://localhost:8080/api/tasks
+    # {"items":[...],"total":N,"offset":0,"limit":50}
 
 ## TC-4. Status change (New -> InProgress)
 
@@ -384,6 +387,87 @@ macOS / Linux:
         -H "Content-Type: application/json" -d '{"title":"load"}' &
     done | sort | uniq -c
     # expected: 200x 201
+
+## TC-12. PAGINATION: the list is bounded and clamps unsafe values
+
+The list endpoint never returns the whole table: `limit` is clamped to 200 and `offset` to `>= 0`,
+and the response envelopes the page with the total, so a client can paginate without ever loading
+an unbounded result set. Ordering is newest-first by `CreatedAt` (indexed), tie-broken by `Id` so a
+page boundary is stable even when tasks share a timestamp.
+
+Windows (PowerShell):
+
+    # an oversized limit is clamped to 200, not rejected
+    $p = Invoke-RestMethod "http://localhost:8080/api/tasks?limit=100000"
+    $p.limit      # => 200
+    $p.total      # => total number of tasks
+
+    # a negative offset is clamped to 0
+    $p2 = Invoke-RestMethod "http://localhost:8080/api/tasks?offset=-5&limit=10"
+    $p2.offset    # => 0
+
+macOS / Linux:
+
+    curl -s "http://localhost:8080/api/tasks?limit=100000" | jq .limit    # => 200
+    curl -s "http://localhost:8080/api/tasks?offset=-5&limit=10" | jq .offset   # => 0
+
+Paging through without overlap or gaps (each page advances `offset` by `limit`):
+
+Windows (PowerShell):
+
+    Invoke-RestMethod "http://localhost:8080/api/tasks?offset=0&limit=2"
+    Invoke-RestMethod "http://localhost:8080/api/tasks?offset=2&limit=2"
+
+macOS / Linux:
+
+    curl -s "http://localhost:8080/api/tasks?offset=0&limit=2"
+    curl -s "http://localhost:8080/api/tasks?offset=2&limit=2"
+
+A malformed value is a client error (400), never a server error:
+
+Windows (PowerShell):
+
+    try { Invoke-RestMethod "http://localhost:8080/api/tasks?limit=abc" }
+    catch { $_.Exception.Response.StatusCode }   # => BadRequest
+
+macOS / Linux:
+
+    curl -s -o /dev/null -w "%{http_code}\n" "http://localhost:8080/api/tasks?limit=abc"   # => 400
+
+## TC-13. History of a non-existent task: 404, not an empty list
+
+`GET /api/tasks/{id}/events` distinguishes "no such task" from "task with no history yet":
+a random (non-existent) id must answer **404**, while an existing task with no events answers
+**200** with an empty array. This keeps a typo in the id from silently looking like an empty history.
+
+Windows (PowerShell):
+
+    $ghost = [guid]::NewGuid()
+    try { Invoke-RestMethod "http://localhost:8080/api/tasks/$ghost/events" }
+    catch { $_.Exception.Response.StatusCode }   # => NotFound
+
+macOS / Linux:
+
+    curl -s -o /dev/null -w "%{http_code}\n" "http://localhost:8080/api/tasks/$(uuidgen --random)/events"
+    # => 404
+
+## TC-14. AT-LEAST-ONCE: a redelivered event is stored only once
+
+Delivery is at-least-once, so the same event can arrive twice (a requeue after a lost ack, or an
+outbox retry whose confirmation was lost). The consumer is idempotent, keyed on the event's
+`EventId` (published as the AMQP `MessageId`): a redelivery is acknowledged but not stored twice.
+
+This case is covered end-to-end by `RedeliveryTests` (they publish the same message to the broker
+twice and assert the listener stores one event). Run them with the integration suite:
+
+    dotnet test TaskManagement.Tests.Integration --filter "FullyQualifiedName~RedeliveryTests"
+
+**Expected result:** two identical deliveries in, exactly one stored event out. Two events with
+*different* `EventId` for the same task are both stored.
+
+Why it works: the listener's `EventStore` keeps a set of seen `EventId`s; `Add` returns false for
+an id already recorded, and `RabbitMqConsumer` logs and ignores such a duplicate (still acking it so
+it is not requeued again). The dedup window equals the bounded EventStore capacity (1000 events).
 
 ## Cleanup
 

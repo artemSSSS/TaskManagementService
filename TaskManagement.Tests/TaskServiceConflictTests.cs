@@ -27,8 +27,8 @@ public sealed class TaskServiceConflictTests
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) =>
             Task.FromResult<TaskItem?>(id == _existing.Id ? _existing : null);
 
-        public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<TaskItem>>(new[] { _existing });
+        public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct) =>
+            Task.FromResult(new PagedResult<TaskItem>(new[] { _existing }, 1));
 
         public Task AddAsync(TaskItem task, CancellationToken ct) => Task.CompletedTask;
 
@@ -124,8 +124,8 @@ public sealed class TaskServiceConflictTests
         public ThrowingRepository(Exception exception) => _exception = exception;
 
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) => Task.FromResult<TaskItem?>(null);
-        public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<TaskItem>>(Array.Empty<TaskItem>());
+        public Task<PagedResult<TaskItem>> GetPageAsync(int offset, int limit, CancellationToken ct) =>
+            Task.FromResult(new PagedResult<TaskItem>(Array.Empty<TaskItem>(), 0));
         public Task AddAsync(TaskItem task, CancellationToken ct) => Task.CompletedTask;
         public void Delete(TaskItem task) { }
         public void AddOutboxMessage(OutboxMessage message) { }

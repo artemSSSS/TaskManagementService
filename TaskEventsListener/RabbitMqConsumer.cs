@@ -103,7 +103,15 @@ public sealed class RabbitMqConsumer : BackgroundService
                     "RabbitMQ task event received: {EventType} {TaskId} {Title} {Status}",
                     evt.EventType, evt.TaskId, evt.Title, evt.Status);
 
-                _store.Add(evt);
+                if (!_store.Add(evt))
+                {
+                    // At-least-once delivery: this event was already recorded (a
+                    // redelivery after a requeue or a retried publish). Ack it as
+                    // processed — it must not be requeued again — and move on.
+                    _logger.LogInformation(
+                        "Duplicate event {EventId} ignored (idempotent consumer)", evt.EventId);
+                }
+
                 channel.BasicAck(args.DeliveryTag, multiple: false);
             }
             catch (Exception ex)

@@ -39,4 +39,14 @@ public sealed record TaskChangedEvent(
     string EventType,
     string Title,
     UserTaskStatus Status,
-    DateTime OccurredAt);
+    DateTime OccurredAt)
+{
+    /// <summary>
+    /// Unique id of this event instance — the idempotency key. Delivery is
+    /// at-least-once, so the same event can arrive again after a reconnect or a
+    /// retried publish; consumers deduplicate by this id. It is generated once per
+    /// event and carried through the outbox payload, so a redelivery keeps the same
+    /// value (unlike <see cref="TaskId"/>, which repeats across a task's events).
+    /// </summary>
+    public Guid EventId { get; init; } = Guid.NewGuid();
+}

@@ -36,6 +36,10 @@ public sealed class AppDbContext : DbContext
         e.Property(x => x.CreatedAt).IsRequired();
         e.Property(x => x.UpdatedAt).IsRequired();
 
+        // The list endpoint orders by CreatedAt and pages with Skip/Take; without
+        // this index it would sort the whole table on every request.
+        e.HasIndex(x => x.CreatedAt);
+
         modelBuilder.Entity<OutboxMessage>(o =>
         {
             o.ToTable("OutboxMessages");
