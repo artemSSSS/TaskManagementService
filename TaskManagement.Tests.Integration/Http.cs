@@ -80,6 +80,18 @@ internal static class Http
         return Deserialize<List<EventDto>>(response);
     }
 
+    /// <summary>GETs the event history of a task through the API's synchronous proxy endpoint.</summary>
+    public static async Task<List<EventDto>> GetTaskHistoryAsync(HttpClient api, Guid taskId)
+    {
+        var response = await api.GetAsync($"/api/tasks/{taskId}/events");
+        response.EnsureSuccessStatusCode();
+        return Deserialize<List<EventDto>>(response);
+    }
+
+    /// <summary>GETs the history endpoint and reports only the status code (never throws on 4xx/5xx).</summary>
+    public static Task<HttpStatusCode> GetTaskHistoryStatusAsync(HttpClient api, Guid taskId) =>
+        GetStatusAsync(api, $"/api/tasks/{taskId}/events");
+
     /// <summary>GETs a path without throwing on non-2xx; returns 0 if the service is unreachable.</summary>
     public static async Task<HttpStatusCode> GetStatusAsync(HttpClient client, string path)
     {

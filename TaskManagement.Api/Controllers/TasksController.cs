@@ -70,4 +70,30 @@ public sealed class TasksController : ControllerBase
         var deleted = await _taskService.DeleteAsync(id, ct);
         return deleted ? NoContent() : NotFound();
     }
+
+    /// <summary>
+    /// Returns the event history of a task as recorded by the listener service.
+    /// This is a synchronous cross-service call: the client waits for the listener's
+    /// answer. When the listener is unavailable the API reports 503 — the data cannot
+    /// be produced locally, and an empty list would be misleading.
+    /// </summary>
+    [HttpGet("{id:guid}/events")]
+    [ProducesResponseType(typeof(IEnumerable<TaskEventResponse>), StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<ActionResult<IEnumerable<TaskEventResponse>>> GetHistory(
+        Guid id,
+        CancellationToken ct)
+    {
+        try
+        {
+            var events = await _taskService.GetHistoryAsync(id, ct);
+            return Ok(events.Select(TaskEventResponse.From));
+        }
+        catch (ListenerUnavailableException)
+        {
+            return StatusCode(
+                StatusCodes.Status503ServiceUnavailable,
+                "The event listener service is unavailable");
+        }
+    }
 }

@@ -51,11 +51,18 @@ public interface ITaskEventPublisher
     Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default);
 }
 
-/// <summary>Synchronous HTTP client for notifying the listener service.</summary>
-public interface ISyncEventClient
+/// <summary>
+/// Synchronous HTTP client for the read edge of the listener service:
+/// fetches the event history of a task and waits for the response,
+/// because the caller needs the data immediately to render the task history.
+/// </summary>
+public interface ITaskEventQueryClient
 {
-    /// <summary>Sends an event to the listener. Throws on failure.</summary>
-    Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default);
+    /// <summary>
+    /// Returns the events recorded for the given task.
+    /// Throws when the listener is unreachable or answers with an error.
+    /// </summary>
+    Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid taskId, CancellationToken ct = default);
 }
 
 /// <summary>Task management business logic.</summary>
@@ -77,8 +84,8 @@ public interface ITaskService
     Task<bool> DeleteAsync(Guid id, CancellationToken ct);
 
     /// <summary>
-    /// Waits for background best-effort sync notifications to complete.
-    /// Used during graceful shutdown so that sending is not cut off midway.
+    /// Returns the task event history from the listener service (synchronous call).
+    /// Throws when the listener is unavailable, so the API can answer 503.
     /// </summary>
-    Task WaitForPendingNotificationsAsync(CancellationToken ct);
+    Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct);
 }

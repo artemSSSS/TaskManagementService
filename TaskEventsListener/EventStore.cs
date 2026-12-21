@@ -23,4 +23,8 @@ public sealed class EventStore
 
     /// <summary>Returns all events in chronological order.</summary>
     public IReadOnlyCollection<TaskChangedEvent> GetAll() => _events.ToArray();
+
+    /// <summary>Returns the events of a single task, in chronological order.</summary>
+    public IReadOnlyList<TaskChangedEvent> GetByTaskId(Guid taskId) =>
+        _events.Where(e => e.TaskId == taskId).ToArray();
 }

@@ -13,19 +13,18 @@ public sealed class TaskServiceConcurrencyTests
     private static TaskService CreateService(
         ITaskRepository repository,
         ITaskEventPublisher publisher,
-        ISyncEventClient syncClient) =>
-        new(repository, publisher, syncClient, NullLogger<TaskService>.Instance);
+        ITaskEventQueryClient historyClient) =>
+        new(repository, publisher, historyClient, NullLogger<TaskService>.Instance);
 
     [Fact]
     public async Task ParallelCreate_EveryOperationProducesExactlyOneOutboxMessage()
     {
         var repository = new FakeRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeSyncClient());
+        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
 
         const int parallelism = 32;
         await Task.WhenAll(Enumerable.Range(0, parallelism)
             .Select(_ => service.CreateAsync("bulk", null, CancellationToken.None)));
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.Equal(parallelism, repository.Items.Count);
         // no lost outbox messages under contention
@@ -37,14 +36,13 @@ public sealed class TaskServiceConcurrencyTests
     public async Task ParallelUpdate_SameTask_LastWriteWins_NoCorruption()
     {
         var repository = new FakeRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeSyncClient());
+        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
         var task = await service.CreateAsync("shared", null, CancellationToken.None);
 
         // concurrent updates of the same task with different titles
         await Task.WhenAll(Enumerable.Range(0, 10)
             .Select(i => service.UpdateAsync(
                 task.Id, $"title-{i}", null, UserTaskStatus.InProgress, CancellationToken.None)));
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         var stored = await service.GetByIdAsync(task.Id, CancellationToken.None);
         Assert.NotNull(stored);
@@ -59,7 +57,7 @@ public sealed class TaskServiceConcurrencyTests
         // SynchronizedRepository models a real database under concurrency:
         // exactly one caller can win the delete race.
         var repository = new SynchronizedRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeSyncClient());
+        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
         var task = await service.CreateAsync("t", null, CancellationToken.None);
 
         var results = await Task.WhenAll(Enumerable.Range(0, 5)
@@ -76,7 +74,7 @@ public sealed class TaskServiceConcurrencyTests
         // the synchronized repository behaves like a single-connection database,
         // so parallel create->update->delete chains must produce exact event accounting
         var repository = new SynchronizedRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeSyncClient());
+        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
 
         const int chains = 20;
         var tasks = Enumerable.Range(0, chains).Select(_ => Task.Run(async () =>
@@ -86,7 +84,6 @@ public sealed class TaskServiceConcurrencyTests
             await service.DeleteAsync(t.Id, CancellationToken.None);
         })).ToArray();
         await Task.WhenAll(tasks);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         // every chain deleted its own task: no leftovers
         Assert.Empty(repository.ItemsSnapshot);
@@ -95,34 +92,16 @@ public sealed class TaskServiceConcurrencyTests
     }
 
     [Fact]
-    public async Task PendingNotificationCounter_ReturnsToZero_AfterBurst()
-    {
-        var repository = new FakeRepository();
-        var service = CreateService(repository, new FakePublisher(), new FastSyncClient());
-
-        await Task.WhenAll(Enumerable.Range(0, 100)
-            .Select(_ => service.CreateAsync("burst", null, CancellationToken.None)));
-
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
-
-        // no pending notifications remain (no counter leak)
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
-        Assert.True(sw.ElapsedMilliseconds < 100);
-    }
-
-    [Fact]
     public async Task PublisherDeadlockFree_UnderHighConcurrency()
     {
         // a publisher with an artificial delay: concurrent publishes must all complete
         var repository = new FakeRepository();
         var publisher = new DelayedPublisher(TimeSpan.FromMilliseconds(10));
-        var service = CreateService(repository, publisher, new FakeSyncClient());
+        var service = CreateService(repository, publisher, new FakeHistoryClient());
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         await Task.WhenAll(Enumerable.Range(0, 50)
             .Select(_ => service.CreateAsync("d", null, CancellationToken.None)));
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
         sw.Stop();
 
         Assert.Equal(50, publisher.Events.Count);
@@ -178,13 +157,6 @@ public sealed class TaskServiceConcurrencyTests
         public void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages) { }
 
         public Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
-    }
-
-    /// <summary>Sync client that completes immediately (fast path).</summary>
-    private sealed class FastSyncClient : ISyncEventClient
-    {
-        public Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
-            Task.CompletedTask;
     }
 
     /// <summary>Publisher with a small delay per publish (simulates broker latency).</summary>

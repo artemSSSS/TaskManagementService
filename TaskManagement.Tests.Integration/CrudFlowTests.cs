@@ -67,26 +67,53 @@ public sealed class CrudFlowTests
     }
 
     [Fact]
-    public async Task Tc5_EventsReachListener_ViaBothChannels_NoDuplicates()
+    public async Task Tc5_EventsReachListener_ViaRabbitMq_NoDuplicates()
     {
         var task = await Http.CreateTaskAsync(_stack.Api, "Event probe");
         await Http.UpdateTaskAsync(_stack.Api, task.Id, "{\"status\":2}");
 
-        // give the background sync notification a moment to arrive
+        // wait for the asynchronous (RabbitMQ) delivery: Created + Updated = 2, no more
         var deadline = DateTime.UtcNow.AddSeconds(15);
         List<EventDto> events = new();
         while (true)
         {
             events = (await Http.GetListenerEventsAsync(_stack.Listener))
                 .Where(e => e.TaskId == task.Id).ToList();
-            if (events.Count >= 4 || DateTime.UtcNow > deadline) break;
+            if (events.Count >= 2 || DateTime.UtcNow > deadline) break;
             await Task.Delay(1000);
         }
 
-        // Created + Updated x (HTTP sync + RabbitMQ) = 4, no more
-        Assert.Equal(4, events.Count);
-        Assert.Contains(events, e => e.EventType == "Created");
-        Assert.Contains(events, e => e.EventType == "Updated");
+        // each change is delivered exactly once, only through the asynchronous channel
+        Assert.Equal(2, events.Count);
+        Assert.Single(events, e => e.EventType == "Created");
+        Assert.Single(events, e => e.EventType == "Updated");
+    }
+
+    [Fact]
+    public async Task Tc5b_EventHistory_IsServedSynchronouslyThroughTheApi()
+    {
+        var task = await Http.CreateTaskAsync(_stack.Api, "History probe");
+        await Http.UpdateTaskAsync(_stack.Api, task.Id, "{\"status\":1}");
+
+        // the API proxies the read to the listener and waits: the events must be
+        // visible through the API's own endpoint once the async delivery has landed
+        var deadline = DateTime.UtcNow.AddSeconds(15);
+        List<EventDto> history = new();
+        while (DateTime.UtcNow < deadline)
+        {
+            var status = await Http.GetTaskHistoryStatusAsync(_stack.Api, task.Id);
+            if (status == System.Net.HttpStatusCode.OK)
+            {
+                history = await Http.GetTaskHistoryAsync(_stack.Api, task.Id);
+                if (history.Count >= 2) break;
+            }
+            await Task.Delay(1000);
+        }
+
+        Assert.Equal(2, history.Count);
+        Assert.All(history, e => Assert.Equal(task.Id, e.TaskId));
+        Assert.Contains(history, e => e.EventType == "Created");
+        Assert.Contains(history, e => e.EventType == "Updated");
     }
 
     [Fact]

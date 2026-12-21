@@ -73,9 +73,11 @@ macOS / Linux:
 
 Statuses: `0 = New`, `1 = InProgress`, `2 = Done`.
 
-## TC-5. Events reach the listener via both channels
+## TC-5. Events reach the listener via RabbitMQ (exactly once)
 
-**Expected result:** for each action — **exactly 2 entries**: one from the synchronous HTTP call, one from RabbitMQ. So for Created + Updated we expect 4 entries and **no duplicates** (no 3+ entries from each channel).
+**Expected result:** for each action — **exactly 1 entry**. Events are delivered only
+asynchronously through RabbitMQ (see "Inter-service communication" in the README). So for
+Created + Updated we expect 2 entries and **no duplicates** (no 3+ entries).
 
 Windows (PowerShell):
 
@@ -89,11 +91,10 @@ macOS / Linux:
     sleep 8
     curl -s http://localhost:8081/api/task-events
 
-You can also check the listener log — both sources are visible there (any platform):
+You can also check the listener log — the event arrives over the queue (any platform):
 
-    docker compose logs listener | grep "task event received"
-    # "Task event received: ..."        <- synchronous HTTP call
-    # "RabbitMQ task event received..." <- event from the queue
+    docker compose logs listener | grep "RabbitMQ task event received"
+    # "RabbitMQ task event received..." <- event from the queue (the only channel)
 
 ## TC-6. Deletion
 
@@ -192,31 +193,32 @@ macOS / Linux:
 
 Expected: `0` (all delivered after step 5).
 
-## TC-8. Listener degradation: the task is created, the sync call does not break the operation
+## TC-8. Listener degradation: task CRUD is unaffected by a dead listener
 
-Kill the listener, create a task — the API must respond 201 (the event goes to the outbox,
-the sync call will retry in the background and fail without affecting the request).
+Kill the listener, create a task — the API must respond 201 and stay fast: the write path is
+asynchronous and never waits for the listener (the event simply waits in the outbox / queue
+until the listener returns).
 
 Step 1 — Kill the listener (same on all platforms):
 
     docker compose stop listener
 
-Step 2 — Create a task — expect 201 and a fast response (under 1 second):
+Step 2 — Create a task — expect 201 and a fast response (well under 1 second):
 
 Windows (PowerShell):
 
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $t = Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
       -ContentType "application/json" `
-      -Body '{"title":"Listener down","description":"Sync notify must not break the request"}'
-    $sw.Stop(); $sw.ElapsedMilliseconds   # the sync channel goes to the background; the response does not wait for it
+      -Body '{"title":"Listener down","description":"Crud must not depend on the listener"}'
+    $sw.Stop(); $sw.ElapsedMilliseconds   # writes are async; the response does not wait for the listener
     $t
 
 macOS / Linux:
 
     time curl -s -X POST http://localhost:8080/api/tasks \
       -H "Content-Type: application/json" \
-      -d '{"title":"Listener down","description":"Sync notify must not break the request"}'
+      -d '{"title":"Listener down","description":"Crud must not depend on the listener"}'
 
 Step 3 — API health is unaffected by the listener:
 
@@ -228,7 +230,7 @@ macOS / Linux:
 
     curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/health   # => 200
 
-Step 4 — Bring the listener back — the RabbitMQ channel redelivers the event:
+Step 4 — Bring the listener back — RabbitMQ redelivers the event:
 
     docker compose start listener
 
@@ -244,16 +246,8 @@ macOS / Linux:
     docker compose logs listener | grep "Listener down"
     # => "RabbitMQ task event received: Created ... Listener down ..."
 
-Step 5 — The API log will contain a warning about the failed sync notification —
-this is expected and marked as non-critical:
-
-Windows (PowerShell):
-
-    docker compose logs api | Select-String "Sync listener notification failed"
-
-macOS / Linux:
-
-    docker compose logs api | grep "Sync listener notification failed"
+(No sync-notification warning is expected in the API log any more: the write path no longer
+makes a synchronous call to the listener. See TC-10 for the synchronous *read* path.)
 
 ## TC-9. CONCURRENCY: a lost delete race returns 404, never 500
 
@@ -288,6 +282,56 @@ first, the database reports that zero rows were affected. EF Core raises
 `TaskConflictException` and rolls the unit of work back (so no orphan outbox event is
 committed), and `TaskService` turns it into "not found". The same applies to a PUT that
 loses a race with a DELETE: it gets 404 instead of 500.
+
+## TC-10. Synchronous history read: 200 when the listener is up, 503 when it is down
+
+The one synchronous cross-service call is the read of a task's event history. Unlike writes,
+it must answer immediately, so it fails fast with 503 when the listener cannot be reached.
+
+Step 1 — Create a task and wait for its event to reach the listener (via RabbitMQ):
+
+Windows (PowerShell):
+
+    $t = Invoke-RestMethod -Method Post http://localhost:8080/api/tasks `
+      -ContentType "application/json" -Body '{"title":"History demo"}'
+    Start-Sleep -Seconds 8
+    Invoke-RestMethod "http://localhost:8080/api/tasks/$($t.id)/events"
+    # => 200 with a JSON array of events for this task
+
+macOS / Linux:
+
+    id=$(curl -s -X POST http://localhost:8080/api/tasks \
+      -H "Content-Type: application/json" -d '{"title":"History demo"}' | jq -r .id)
+    sleep 8
+    curl -s "http://localhost:8080/api/tasks/$id/events"
+    # => 200 with a JSON array of events for this task
+
+Step 2 — Kill the listener and repeat the read — expect 503 (not 200 with an empty list):
+
+    docker compose stop listener
+
+Windows (PowerShell):
+
+    (Invoke-WebRequest -Uri "http://localhost:8080/api/tasks/$($t.id)/events" `
+      -UseBasicParsing -SkipHttpErrorCheck).StatusCode   # => 503
+
+macOS / Linux:
+
+    curl -s -o /dev/null -w "%{http_code}\n" "http://localhost:8080/api/tasks/$id/events"
+    # => 503
+
+Step 3 — Confirm CRUD still works while the listener is down (the read path's coupling is
+confined to this endpoint):
+
+Windows (PowerShell):
+
+    (Invoke-WebRequest -Uri http://localhost:8080/api/tasks -UseBasicParsing).StatusCode   # => 200
+
+macOS / Linux:
+
+    curl -s -o /dev/null -w "%{http_code}\n" http://localhost:8080/api/tasks   # => 200
+
+    docker compose start listener   # restore for later tests
 
 ## Cleanup
 

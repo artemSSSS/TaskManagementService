@@ -13,7 +13,7 @@ namespace TaskManagement.Tests;
 public sealed class TaskServiceConflictTests
 {
     private static TaskService CreateService(ITaskRepository repository) =>
-        new(repository, new FakePublisher(), new FakeSyncClient(), NullLogger<TaskService>.Instance);
+        new(repository, new FakePublisher(), new FakeHistoryClient(), NullLogger<TaskService>.Instance);
 
     /// <summary>Repository whose SaveChanges always reports a concurrency conflict.</summary>
     private sealed class ConflictRepository : ITaskRepository
@@ -98,10 +98,9 @@ public sealed class TaskServiceConflictTests
         var repository = new ConflictRepository(task);
         var publisher = new FakePublisher();
         var service = new TaskService(
-            repository, publisher, new FakeSyncClient(), NullLogger<TaskService>.Instance);
+            repository, publisher, new FakeHistoryClient(), NullLogger<TaskService>.Instance);
 
         await service.DeleteAsync(task.Id, CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.Empty(publisher.Events);
     }

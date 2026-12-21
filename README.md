@@ -5,7 +5,7 @@ Stack: .NET 8, ASP.NET Core Web API, EF Core + PostgreSQL, RabbitMQ, OpenTelemet
 
 The repository contains two independent assignments from [Task.md](Task.md):
 
-- **Task 1** — this service: task CRUD API + event listener (sync HTTP channel and RabbitMQ outbox).
+- **Task 1** — this service: task CRUD API + event listener (asynchronous event delivery via RabbitMQ outbox, synchronous history reads over HTTP).
 - **Task 2** — a standalone SQL table-valued function returning daily payment totals per client ([`Task2-SqlFunction/`](Task2-SqlFunction)). It has its own docker compose stack and is fully self-contained.
 
 Full manual end-to-end test cases are in [TEST_CASES.md](TEST_CASES.md).
@@ -28,6 +28,7 @@ Wait until everything is `Healthy` (takes ~30 seconds on the first build):
 | API healthcheck (DB + everything else) | http://localhost:8080/health |
 | Listener healthcheck (checks RabbitMQ) | http://localhost:8081/health |
 | Events accumulated by the listener | http://localhost:8081/api/task-events |
+| Event history of one task (via the API) | http://localhost:8080/api/tasks/{id}/events |
 | RabbitMQ Management UI | http://localhost:15672 (guest / guest) |
 
 ---
@@ -109,8 +110,22 @@ macOS / Linux:
 
     curl -s http://localhost:8081/api/task-events
 
-Every task change reaches the listener twice: once through the synchronous HTTP channel,
-once through RabbitMQ (see the "Reliability" section below).
+Every task change reaches the listener exactly once, and only through RabbitMQ
+(the asynchronous channel — see the "Reliability" and "Inter-service communication" sections below).
+
+### Ask the API for the event history of a single task (synchronous call)
+
+Here the caller needs the answer immediately, so the API calls the listener
+synchronously and waits for it. If the listener is down the API answers **503**
+(it cannot fabricate the history locally, and an empty list would be misleading).
+
+Windows (PowerShell):
+
+    Invoke-RestMethod "http://localhost:8080/api/tasks/$($t.id)/events"
+
+macOS / Linux:
+
+    curl -s "http://localhost:8080/api/tasks/$id/events"
 
 ### Full test cases
 
@@ -138,18 +153,18 @@ Run a single test group:
 
 | Test file | What it verifies |
 |---|---|
-| `TaskServiceTests` | CRUD, partial updates, RabbitMQ/listener failures don't break the operation, event stays in the outbox, slow listener doesn't delay the response |
+| `TaskServiceTests` | CRUD, partial updates, RabbitMQ failure doesn't break the operation, event stays in the outbox, a slow publisher doesn't delay the response, history reads delegate to the listener client |
 | `TaskServiceEdgeCaseTests` | missing-entity paths, repeated deletes, exact max-length and unicode titles, idempotent updates, event payload matches state at commit time, cancelled tokens |
 | `TaskServiceConcurrencyTests` | parallel creates/updates/deletes: no lost outbox messages, last-write-wins, exactly one delete winner, no deadlock with a slow publisher |
 | `TaskServiceConflictTests` | a lost database race becomes "not found" instead of an exception, and emits no event for the operation that was rolled back |
-| `TaskControllerTests` | HTTP status mapping: 201/200/204/400/404, response shape |
+| `TaskControllerTests` | HTTP status mapping: 201/200/204/400/404, 503 when the listener is unavailable, response shape |
 | `OutboxDispatcherTests` | delivery and marking, return to the queue on publish failure, broken payload doesn't block the loop, empty queue |
 | `OutboxDispatcherEdgeCaseTests` | batching, broker errors, cancellation, malformed payloads, repository failures |
 | `EventSerializationTests` | lossless round-trip of the event payload (all event types and statuses) |
 | `EventStoreTests` / `EventStoreEdgeCaseTests` | 1000-event limit with exact eviction of the oldest, snapshot semantics, concurrent readers and writers, field fidelity |
 | `TaskItemDomainTests` | stable numeric status values and the wire contract of the event payload (property names, unknown-field tolerance) |
 | `ContractValidationTests` | `[Required]`/`[StringLength]` present on contracts, nullable status for partial update, `TaskResponse` mapping |
-| `TaskServiceLoggingTests` | error vs warning level on the failure paths, silence on the happy path |
+| `TaskServiceLoggingTests` | an error with the outbox-retry hint on a failed publish; no errors on the happy path; a history-read failure propagates (no misleading success log) |
 
 ## Integration tests (automated end-to-end)
 
@@ -162,7 +177,7 @@ container mid-run and verify recovery.
 
 | Test file | What it verifies |
 |---|---|
-| `CrudFlowTests` | TC-1..TC-6 through real HTTP: create, validate, list, update, delete, event trail |
+| `CrudFlowTests` | TC-1..TC-6 and TC-10 through real HTTP: create, validate, list, update, delete, event trail, synchronous history read |
 | `ValidationTests` | malformed JSON, missing/empty/oversized fields, wrong content type, unknown routes and methods, bad ids, boundary lengths |
 | `EdgeCaseFlowTests` | concurrent creates/updates/deletes of the same resource, update/delete races, max-length titles, full lifecycle event accounting |
 | `ReliabilityTests` | TC-7, TC-8: broker and listener killed mid-run, the API keeps serving and no event is lost |
@@ -200,12 +215,53 @@ TEST_CASES.md still documents the same scenarios as manual commands
 ## Architecture
 
 - **TaskManagement.Domain** — pure entities: `TaskItem`, `OutboxMessage`, `TaskChangedEvent`. Depends on nothing.
-- **TaskManagement.Application** — repository interfaces, `TaskService` business logic, background `OutboxDispatcher` (guaranteed delivery), background best-effort sync notifications. Depends only on Domain + DI/Logging abstractions.
-- **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository`, `EfOutboxRepository` with `FOR UPDATE SKIP LOCKED`), reliable `RabbitMqPublisher`, HTTP client `SyncEventClient`, EF migrations.
+- **TaskManagement.Application** — repository interfaces, `TaskService` business logic, background `OutboxDispatcher` (guaranteed delivery), the `ITaskEventQueryClient` port for synchronous history reads. Depends only on Domain + DI/Logging abstractions.
+- **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository`, `EfOutboxRepository` with `FOR UPDATE SKIP LOCKED`), reliable `RabbitMqPublisher`, HTTP client `ListenerEventClient` (read-only, synchronous), EF migrations.
 - **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry.
-- **TaskEventsListener** — a separate service: REST endpoint for synchronous notifications + RabbitMQ consumer (manual ack, auto-reconnect), bounded in-memory EventStore (max 1000 events).
-- **TaskManagement.Tests** — 91 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API controllers and contracts (validation attributes, status mapping, DTO shape).
-- **TaskManagement.Tests.Integration** — 54 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows, request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak).
+- **TaskEventsListener** — a separate service: RabbitMQ consumer (manual ack, auto-reconnect), read-only REST endpoints for the synchronous history query, bounded in-memory EventStore (max 1000 events).
+- **TaskManagement.Tests** — 91 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure, history reads and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound and thread safety), API controllers and contracts (validation attributes, status mapping including 503, DTO shape).
+- **TaskManagement.Tests.Integration** — 55 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows (including the synchronous history read), request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak).
+
+## Inter-service communication: what is synchronous and what is asynchronous
+
+The API and the listener talk to each other in two directions, and each direction uses the
+communication style that fits the problem. Deliberately **not** one duplicated stream — writes
+and reads are inherently different.
+
+### Asynchronous — task change *events* (write path)
+
+When a task is created, updated or deleted, the change and its event are committed in the same
+database transaction (transactional outbox), and the event is delivered to the listener **only**
+through RabbitMQ.
+
+*Why asynchronous here:* this is a fan-out/notification concern in a large, high-load system.
+The publisher must not be coupled to the number, speed or availability of subscribers. Wrapping
+the user's request in a synchronous HTTP call to every subscriber would make p99 latency depend
+on the slowest subscriber and would turn a subscriber outage into a user-visible failure.
+The outbox + publisher-confirms path gives **at-least-once** delivery with retries instead.
+
+*What we sacrifice:* **eventual consistency.** The listener may lag behind the write by a few
+seconds (until the dispatcher runs) and, on redelivery, may receive a duplicate — so consumers
+must be idempotent. In exchange, the write path stays fast and is immune to listener outages.
+
+### Synchronous — task *history* reads (read path)
+
+`GET /api/tasks/{id}/events` asks the listener for one task's event history over HTTP and **waits**
+for the answer.
+
+*Why synchronous here:* the caller needs the data *right now* to render the response. There is
+nothing to decouple — the request cannot return before the data exists. An async/queue-based read
+would either return a "come back later" ticket or require the API to poll, which is worse UX and
+more moving parts for a simple query. A direct request/response call with a retry policy
+(`StandardResilienceHandler`) is the simplest correct answer.
+
+*What we sacrifice:* **availability coupling for this read.** When the listener is unreachable the
+API returns **503** rather than a plausible-but-wrong empty list — the history genuinely lives in
+the listener, and hiding its absence would be a lie. This trade-off is acceptable because it is
+confined to the read endpoint: task CRUD never depends on the listener.
+
+In short: **fire-and-forget writes are asynchronous (decoupled, eventual, at-least-once);
+"answer me now" reads are synchronous (coupled, immediate, fail-fast with 503).**
 
 ## Reliability (production-grade decisions)
 
@@ -217,14 +273,20 @@ TEST_CASES.md still documents the same scenarios as manual commands
 3. **No duplicates when the broker is healthy.** Fast publication happens immediately; the outbox
    row is marked delivered in the same transaction — the dispatcher will never see it. If the
    fast publish fails, the row goes back to the queue and is retried.
-4. **Resilient RabbitMQ client.** Lazy reconnect after a disconnect (the service doesn't die at
-   startup and doesn't stop working forever), 30s heartbeat, confirm on every publish.
+4. **Resilient RabbitMQ client with a bounded connect.** Lazy reconnect after a disconnect
+   (the service doesn't die at startup and doesn't stop working forever), 30s heartbeat, confirm
+   on every publish. Connect/handshake attempts are explicitly bounded (`RequestedConnectionTimeout`,
+   `HandshakeContinuationTimeout`), so a dead broker fails fast instead of inheriting the OS TCP
+   timeout (tens of seconds) and stalling the request.
 5. **Consumer with manual ack.** A message is acknowledged only after successful processing;
    on failure — nack + requeue. The consumer loop automatically reconnects to the broker.
-6. **The sync channel doesn't block the user response.** The notification to the listener is sent
-   in the background: with the listener down the API responds in milliseconds instead of waiting
-   through all retries until the timeout (`StandardResilienceHandler`, exponential backoff,
-   10s HttpClient timeout). Background notifications are drained on graceful shutdown.
+6. **Writes are decoupled from subscribers, and the fast path is bounded.** Task changes never wait
+   for the listener: the event is persisted in the outbox and published in the background. The
+   in-request publish is strictly best-effort — it acquires the publisher lock with a short timeout
+   (500 ms), so a request never queues behind the background dispatcher retrying against a dead
+   broker; on contention the event is simply delivered by the outbox dispatcher. With the listener
+   or the broker down the API still answers quickly and nothing is lost (see the next section for
+   why writes are asynchronous and reads are not).
 7. **Delivery failure doesn't affect the business operation.** If RabbitMQ or the listener is
    unavailable, the user request still completes successfully — the event just waits its turn in the outbox.
 8. **EF migrations instead of EnsureCreated.** The DB schema is versioned (`Database.Migrate()` at startup).
@@ -246,12 +308,13 @@ TEST_CASES.md still documents the same scenarios as manual commands
 | 3. No duplicates with a healthy broker | `OutboxDispatcherTests` | TC-5 |
 | 4. Resilient RabbitMQ client | — | TC-7 |
 | 5. Consumer with manual ack / reconnect | — | TC-7, TC-8 |
-| 6. Sync channel doesn't block the response | `TaskServiceTests` | TC-8 |
+| 6. Writes decoupled from subscribers (async) | `TaskServiceTests` | TC-8 |
 | 7. Delivery failure doesn't affect the operation | `TaskServiceTests` | TC-7, TC-8 |
 | 8. EF migrations | — | TC-1 (startup with a clean DB) |
 | 9. Healthchecks | — | all TCs |
 | 10. Observability | — | container logs |
 | 11. Concurrency conflicts are 404, not 500 | `TaskServiceConflictTests`, `TaskServiceConcurrencyTests` | TC-9, `EdgeCaseFlowTests` |
+| 12. Sync history read returns 503 when the listener is down | `TaskControllerTests`, `TaskServiceLoggingTests` | TC-10 |
 
 Items marked "—" in the unit-test column cannot be verified without a real
 PostgreSQL/RabbitMQ (would require Testcontainers): there, the actual behavior of

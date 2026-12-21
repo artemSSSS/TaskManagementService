@@ -50,16 +50,15 @@ public sealed class FakePublisher : ITaskEventPublisher
     }
 }
 
-/// <summary>Stub synchronous client.</summary>
-public sealed class FakeSyncClient : ISyncEventClient
+/// <summary>Stub synchronous history client (reads the listener's event history).</summary>
+public sealed class FakeHistoryClient : ITaskEventQueryClient
 {
     public List<TaskChangedEvent> Events { get; } = new();
 
-    public Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default)
-    {
-        Events.Add(evt);
-        return Task.CompletedTask;
-    }
+    public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(
+        Guid taskId, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<TaskChangedEvent>>(
+            Events.Where(e => e.TaskId == taskId).ToList());
 }
 
 public sealed class TaskServiceTests
@@ -67,25 +66,25 @@ public sealed class TaskServiceTests
     private static TaskService CreateService(
         FakeRepository repository,
         ITaskEventPublisher publisher,
-        ISyncEventClient syncClient) =>
-        new(repository, publisher, syncClient, NullLogger<TaskService>.Instance);
+        ITaskEventQueryClient historyClient) =>
+        new(repository, publisher, historyClient, NullLogger<TaskService>.Instance);
 
     [Fact]
-    public async Task CreateAsync_SetsFields_AndSendsEvents()
+    public async Task CreateAsync_SetsFields_AndPublishesEvent()
     {
         var repository = new FakeRepository();
         var publisher = new FakePublisher();
-        var syncClient = new FakeSyncClient();
-        var service = CreateService(repository, publisher, syncClient);
+        var historyClient = new FakeHistoryClient();
+        var service = CreateService(repository, publisher, historyClient);
 
         var task = await service.CreateAsync("Title", "Description", CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.Equal("Title", task.Title);
         Assert.Equal(UserTaskStatus.New, task.Status);
         Assert.Equal(task.CreatedAt, task.UpdatedAt);
+
+        // exactly one channel: the asynchronous publish. No duplicate sync write.
         Assert.Single(publisher.Events);
-        Assert.Single(syncClient.Events);
         Assert.Equal("Created", publisher.Events[0].EventType);
         Assert.Single(repository.Outbox);
 
@@ -94,64 +93,60 @@ public sealed class TaskServiceTests
     }
 
     [Fact]
-    public async Task UpdateAsync_ChangesFields_AndSendsUpdatedEvent()
+    public async Task UpdateAsync_ChangesFields_AndPublishesUpdatedEvent()
     {
         var repository = new FakeRepository();
         var publisher = new FakePublisher();
-        var syncClient = new FakeSyncClient();
-        var service = CreateService(repository, publisher, syncClient);
+        var historyClient = new FakeHistoryClient();
+        var service = CreateService(repository, publisher, historyClient);
 
         var task = await service.CreateAsync("Old title", null, CancellationToken.None);
         publisher.Events.Clear();
-        syncClient.Events.Clear();
 
         var updated = await service.UpdateAsync(
             task.Id, "New title", null, UserTaskStatus.InProgress, CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.NotNull(updated);
         Assert.Equal("New title", updated!.Title);
         Assert.Equal(UserTaskStatus.InProgress, updated.Status);
         Assert.True(updated.UpdatedAt >= task.UpdatedAt);
         Assert.Equal("Updated", publisher.Events.Single().EventType);
-        Assert.Single(syncClient.Events);
     }
 
     [Fact]
-    public async Task UpdateAsync_NonExistingTask_ReturnsNull_AndSendsNothing()
+    public async Task UpdateAsync_NonExistingTask_ReturnsNull_AndPublishesNothing()
     {
-        var service = CreateService(new FakeRepository(), new FakePublisher(), new FakeSyncClient());
+        var publisher = new FakePublisher();
+        var service = CreateService(new FakeRepository(), publisher, new FakeHistoryClient());
 
         var result = await service.UpdateAsync(Guid.NewGuid(), null, null, null, CancellationToken.None);
 
         Assert.Null(result);
+        Assert.Empty(publisher.Events);
     }
 
     [Fact]
-    public async Task DeleteAsync_RemovesTask_AndSendsDeletedEvent()
+    public async Task DeleteAsync_RemovesTask_AndPublishesDeletedEvent()
     {
         var repository = new FakeRepository();
         var publisher = new FakePublisher();
-        var syncClient = new FakeSyncClient();
-        var service = CreateService(repository, publisher, syncClient);
+        var historyClient = new FakeHistoryClient();
+        var service = CreateService(repository, publisher, historyClient);
 
         var task = await service.CreateAsync("Title", null, CancellationToken.None);
         publisher.Events.Clear();
-        syncClient.Events.Clear();
 
         var deleted = await service.DeleteAsync(task.Id, CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
 
         Assert.True(deleted);
         Assert.Empty(repository.Items);
         Assert.Equal("Deleted", publisher.Events.Single().EventType);
-        Assert.Single(syncClient.Events);
     }
 
     [Fact]
     public async Task DeleteAsync_NonExistingTask_ReturnsFalse()
     {
-        var service = CreateService(new FakeRepository(), new FakePublisher(), new FakeSyncClient());
+        var service = CreateService(new FakeRepository(), new FakePublisher(), new FakeHistoryClient());
 
         var deleted = await service.DeleteAsync(Guid.NewGuid(), CancellationToken.None);
 
@@ -163,8 +158,7 @@ public sealed class TaskServiceTests
     {
         var repository = new FakeRepository();
         var publisher = new FailingPublisher();
-        var syncClient = new FakeSyncClient();
-        var service = CreateService(repository, publisher, syncClient);
+        var service = CreateService(repository, publisher, new FakeHistoryClient());
 
         var task = await service.CreateAsync("Title", null, CancellationToken.None);
 
@@ -175,94 +169,24 @@ public sealed class TaskServiceTests
     }
 
     [Fact]
-    public async Task SyncFailure_DoesNotBreakOperation()
+    public async Task GetHistoryAsync_DelegatesToTheListenerClient()
     {
-        var repository = new FakeRepository();
-        var publisher = new FakePublisher();
-        var syncClient = new FailingSyncClient();
-        var service = CreateService(repository, publisher, syncClient);
+        var historyClient = new FakeHistoryClient();
+        var taskId = Guid.NewGuid();
+        historyClient.Events.Add(new TaskChangedEvent(
+            taskId, "Created", "T", UserTaskStatus.New, DateTime.UtcNow));
 
-        var task = await service.CreateAsync("Title", null, CancellationToken.None);
+        var service = CreateService(new FakeRepository(), new FakePublisher(), historyClient);
 
-        Assert.Single(repository.Items);
-        Assert.Single(publisher.Events);
-        Assert.Single(repository.Outbox);
-    }
+        var history = await service.GetHistoryAsync(taskId, CancellationToken.None);
 
-    [Fact]
-    public async Task SlowListener_DoesNotDelayTheOperation()
-    {
-        // a slow/unavailable listener must not delay the user response:
-        // the sync notification goes to the background
-        var repository = new FakeRepository();
-        var publisher = new FakePublisher();
-        var syncClient = new SlowSyncClient(TimeSpan.FromSeconds(5));
-        var service = CreateService(repository, publisher, syncClient);
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        await service.CreateAsync("Title", null, CancellationToken.None);
-        sw.Stop();
-
-        Assert.True(sw.ElapsedMilliseconds < 1000,
-            $"Operation took {sw.ElapsedMilliseconds} ms — waiting for the slow listener blocks the request");
-
-        // wait for the background notification to complete
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
-        Assert.Single(syncClient.Events);
-    }
-
-    [Fact]
-    public async Task SyncFailure_IsLoggedAsNonCritical_AndDoesNotAffectOutbox()
-    {
-        var repository = new FakeRepository();
-        var publisher = new FakePublisher();
-        var syncClient = new FailingSyncClient();
-        var service = CreateService(repository, publisher, syncClient);
-
-        var task = await service.CreateAsync("Title", null, CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
-
-        // business operation succeeds, event sent to RabbitMQ, outbox closed
-        Assert.Single(repository.Items);
-        Assert.Single(publisher.Events);
-        Assert.NotNull(repository.Outbox[0].DeliveredAt);
-    }
-
-    [Fact]
-    public async Task WaitForPendingNotifications_ReturnsImmediately_WhenNothingPending()
-    {
-        var service = CreateService(new FakeRepository(), new FakePublisher(), new FakeSyncClient());
-
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
-
-        Assert.True(sw.ElapsedMilliseconds < 100);
+        Assert.Single(history);
+        Assert.Equal(taskId, history[0].TaskId);
     }
 
     private sealed class FailingPublisher : ITaskEventPublisher
     {
         public Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
             throw new InvalidOperationException("RabbitMQ unavailable");
-    }
-
-    private sealed class FailingSyncClient : ISyncEventClient
-    {
-        public Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
-            throw new HttpRequestException("Listener unavailable");
-    }
-
-    /// <summary>A listener that responds slowly (simulating overload/timeout).</summary>
-    private sealed class SlowSyncClient : ISyncEventClient
-    {
-        private readonly TimeSpan _delay;
-        public List<TaskChangedEvent> Events { get; } = new();
-
-        public SlowSyncClient(TimeSpan delay) => _delay = delay;
-
-        public async Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default)
-        {
-            await Task.Delay(_delay, ct);
-            Events.Add(evt);
-        }
     }
 }

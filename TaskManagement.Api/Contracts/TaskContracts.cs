@@ -35,3 +35,16 @@ public sealed record TaskResponse(
     public static TaskResponse From(TaskItem task) =>
         new(task.Id, task.Title, task.Description, task.Status, task.CreatedAt, task.UpdatedAt);
 }
+
+/// <summary>Task change event as exposed by the history endpoint.</summary>
+public sealed record TaskEventResponse(
+    Guid TaskId,
+    string EventType,
+    string Title,
+    UserTaskStatus Status,
+    DateTime OccurredAt)
+{
+    /// <summary>Maps the domain event to the response DTO.</summary>
+    public static TaskEventResponse From(TaskChangedEvent evt) =>
+        new(evt.TaskId, evt.EventType, evt.Title, evt.Status, evt.OccurredAt);
+}

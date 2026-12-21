@@ -53,9 +53,7 @@ public sealed class ReliabilityTests
         var survivorEvent = await WaitForEventAsync(task.Id, timeoutSeconds: 45);
         Assert.Contains(survivorEvent, e => e.EventType == "Created");
 
-        // 5. The outbox must fully drain eventually. Do not check right after step 4:
-        // the event can arrive via the fast sync channel while the dispatcher still
-        // has queued messages to publish (5s poll cycle), so poll until the deadline.
+        // 5. The outbox must fully drain eventually (5s dispatcher poll cycle)
         var undelivered = await WaitforOutboxToDrainAsync(timeoutSeconds: 30);
         Assert.Equal("0", undelivered.Trim());
     }
@@ -69,10 +67,10 @@ public sealed class ReliabilityTests
         TaskDto task;
         try
         {
-            // 2. The API responds fast; sync retries run in the background
+            // 2. The API responds fast; writes are asynchronous and never wait for the listener
             var sw = System.Diagnostics.Stopwatch.StartNew();
             task = await Http.CreateTaskAsync(
-                _stack.Api, "Listener down", "Sync notify must not break the request");
+                _stack.Api, "Listener down", "Crud must not depend on the listener");
             sw.Stop();
 
             Assert.True(sw.ElapsedMilliseconds < 2000,

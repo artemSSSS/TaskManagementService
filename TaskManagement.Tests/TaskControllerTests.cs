@@ -19,6 +19,8 @@ public sealed class TasksControllerTests
         public IReadOnlyList<TaskItem> Tasks { get; set; } = Array.Empty<TaskItem>();
         public bool DeleteResult { get; set; }
         public Exception? ThrowOnUpdate { get; set; }
+        public IReadOnlyList<TaskChangedEvent> History { get; set; } = Array.Empty<TaskChangedEvent>();
+        public Exception? ThrowOnHistory { get; set; }
 
         public Task<TaskItem> CreateAsync(string title, string? description, CancellationToken ct) =>
             throw new NotSupportedException();
@@ -39,7 +41,11 @@ public sealed class TasksControllerTests
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) =>
             Task.FromResult(TaskToReturn);
 
-        public Task WaitForPendingNotificationsAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct)
+        {
+            if (ThrowOnHistory is not null) throw ThrowOnHistory;
+            return Task.FromResult(History);
+        }
     }
 
     private static TasksController CreateController(StubTaskService service) =>
@@ -178,6 +184,59 @@ public sealed class TasksControllerTests
         Assert.IsType<NotFoundResult>(result);
     }
 
+    // ---------- history (synchronous cross-service read) ----------
+
+    [Fact]
+    public async Task GetHistory_Found_Returns200_WithMappedEvents()
+    {
+        var taskId = Guid.NewGuid();
+        var service = new StubTaskService
+        {
+            History = new[]
+            {
+                new TaskChangedEvent(taskId, "Created", "T", UserTaskStatus.New, DateTime.UtcNow),
+                new TaskChangedEvent(taskId, "Updated", "T", UserTaskStatus.Done, DateTime.UtcNow)
+            }
+        };
+        var controller = CreateController(service);
+
+        var result = await controller.GetHistory(taskId, CancellationToken.None);
+
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        var events = Assert.IsAssignableFrom<IEnumerable<TaskEventResponse>>(ok.Value).ToList();
+        Assert.Equal(2, events.Count);
+        Assert.Equal("Created", events[0].EventType);
+        Assert.Equal("Updated", events[1].EventType);
+    }
+
+    [Fact]
+    public async Task GetHistory_Empty_Returns200_WithEmptyList()
+    {
+        var controller = CreateController(new StubTaskService());
+
+        var result = await controller.GetHistory(Guid.NewGuid(), CancellationToken.None);
+
+        var ok = Assert.IsType<OkObjectResult>(result.Result);
+        Assert.Empty(Assert.IsAssignableFrom<IEnumerable<TaskEventResponse>>(ok.Value));
+    }
+
+    [Fact]
+    public async Task GetHistory_ListenerUnavailable_Returns503()
+    {
+        // the synchronous read cannot be served locally: the client must be told
+        // the listener is down rather than getting a misleading empty list
+        var service = new StubTaskService
+        {
+            ThrowOnHistory = new ListenerUnavailableException("listener down")
+        };
+        var controller = CreateController(service);
+
+        var result = await controller.GetHistory(Guid.NewGuid(), CancellationToken.None);
+
+        var status = Assert.IsType<ObjectResult>(result.Result);
+        Assert.Equal(503, status.StatusCode);
+    }
+
     // ---------- helpers ----------
 
     private static TaskItem MakeTask(string title, UserTaskStatus status = UserTaskStatus.New) => new()
@@ -211,7 +270,8 @@ public sealed class TasksControllerTests
         public Task<bool> DeleteAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
-        public Task WaitForPendingNotificationsAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct) =>
+            throw new NotSupportedException();
     }
 
     private sealed class RecordingUpdateService : ITaskService
@@ -238,6 +298,7 @@ public sealed class TasksControllerTests
         public Task<bool> DeleteAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
         public Task<IReadOnlyList<TaskItem>> GetAllAsync(CancellationToken ct) => throw new NotSupportedException();
         public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) => throw new NotSupportedException();
-        public Task WaitForPendingNotificationsAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct) =>
+            throw new NotSupportedException();
     }
 }

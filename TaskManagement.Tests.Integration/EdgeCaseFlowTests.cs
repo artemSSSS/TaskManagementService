@@ -199,22 +199,22 @@ public sealed class EdgeCaseFlowTests
         await Http.UpdateTaskAsync(_stack.Api, task.Id, "{\"status\":2,\"title\":\"renamed\"}");
         await _stack.Api.DeleteAsync($"/api/tasks/{task.Id}");
 
-        // wait for both channels to deliver
+        // wait for the asynchronous delivery
         var deadline = DateTime.UtcNow.AddSeconds(20);
         List<EventDto> events = new();
         while (DateTime.UtcNow < deadline)
         {
             events = (await Http.GetListenerEventsAsync(_stack.Listener))
                 .Where(e => e.TaskId == task.Id).ToList();
-            if (events.Count >= 8) break; // 4 ops * 2 channels
+            if (events.Count >= 4) break; // 4 ops, one asynchronous delivery each
             await Task.Delay(1000);
         }
 
-        // every operation reached the listener via both channels (2 channels x 4 ops)
-        Assert.Equal(8, events.Count);
-        Assert.Equal(2, events.Count(e => e.EventType == "Created"));
-        Assert.Equal(4, events.Count(e => e.EventType == "Updated"));
-        Assert.Equal(2, events.Count(e => e.EventType == "Deleted"));
+        // every operation reached the listener exactly once (asynchronous channel only)
+        Assert.Equal(4, events.Count);
+        Assert.Single(events, e => e.EventType == "Created");
+        Assert.Equal(2, events.Count(e => e.EventType == "Updated"));
+        Assert.Single(events, e => e.EventType == "Deleted");
         Assert.Contains(events, e => e.Title == "renamed");
     }
 }

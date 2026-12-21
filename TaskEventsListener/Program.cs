@@ -45,20 +45,13 @@ builder.Services.AddOpenTelemetry()
 
 var app = builder.Build();
 
-app.MapPost("/api/task-events", (
-    TaskChangedEvent evt,
-    EventStore store,
-    ILogger<Program> logger) =>
-{
-    logger.LogInformation(
-        "Task event received: {EventType} {TaskId} {Title} {Status}",
-        evt.EventType, evt.TaskId, evt.Title, evt.Status);
-
-    store.Add(evt);
-    return Results.Accepted();
-});
-
+// Read edge (synchronous): the Task Management API calls these endpoints and waits
+// for the response. Events themselves arrive only asynchronously via RabbitMQ
+// (see RabbitMqConsumer), so there is no write endpoint for events here.
 app.MapGet("/api/task-events", (EventStore store) => Results.Ok(store.GetAll()));
+
+app.MapGet("/api/task-events/{taskId:guid}", (Guid taskId, EventStore store) =>
+    Results.Ok(store.GetByTaskId(taskId)));
 
 app.MapHealthChecks("/health");
 

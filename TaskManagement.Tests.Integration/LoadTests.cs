@@ -225,8 +225,7 @@ public sealed class LoadTests
 
         Assert.Empty(errors);
 
-        // after the storm the listener eventually receives all Updated events
-        // via RabbitMQ (the sync channel is best-effort and may drop some)
+        // after the storm the listener receives all Updated events via RabbitMQ
         var deadline = DateTime.UtcNow.AddSeconds(45);
         var taskIds = tasks.Select(t => t.Id).ToHashSet();
         int updatedEvents = 0;

@@ -25,8 +25,9 @@ builder.Services.AddSingleton<ITaskEventPublisher, RabbitMqPublisher>();
 // Persistent redelivery of events from the outbox
 builder.Services.AddHostedService<OutboxDispatcher>();
 
-// Sync client with retry on transient listener failures
-builder.Services.AddHttpClient<ISyncEventClient, SyncEventClient>((sp, client) =>
+// Sync client with retry on transient listener failures.
+// Used only for reads (task event history); writes are delivered asynchronously.
+builder.Services.AddHttpClient<ITaskEventQueryClient, ListenerEventClient>((sp, client) =>
 {
     client.BaseAddress = new Uri(
         sp.GetRequiredService<IConfiguration>()["EventListener:BaseUrl"] ?? "http://localhost:8081");
@@ -95,16 +96,5 @@ app.UseExceptionHandler(errorApp =>
 
 app.MapControllers();
 app.MapHealthChecks("/health");
-
-// Graceful shutdown: let background best-effort sync notifications finish
-// so that sending is not cut off midway.
-var lifetime = app.Services.GetRequiredService<IHostApplicationLifetime>();
-lifetime.ApplicationStopping.Register(() =>
-{
-    using var scope = app.Services.CreateScope();
-    var taskService = scope.ServiceProvider.GetRequiredService<ITaskService>();
-    taskService.WaitForPendingNotificationsAsync(
-        lifetime.ApplicationStopping).GetAwaiter().GetResult();
-});
 
 app.Run();

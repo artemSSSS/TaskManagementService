@@ -35,17 +35,18 @@ internal sealed class CapturingLogger<T> : ILogger<T>
 }
 
 /// <summary>
-/// Tests that failures are logged correctly: a failed publish must produce
-/// an error, a failed sync notification a warning (non-critical channel).
+/// Tests that failures are logged correctly: a failed publish of the asynchronous
+/// event (RabbitMQ) must produce an error and mention the outbox retry, while a
+/// successful operation logs no errors.
 /// </summary>
 public sealed class TaskServiceLoggingTests
 {
     private static TaskService CreateService(
         FakeRepository repository,
         ITaskEventPublisher publisher,
-        ISyncEventClient syncClient,
+        ITaskEventQueryClient historyClient,
         CapturingLogger<TaskService> logger) =>
-        new(repository, publisher, syncClient, logger);
+        new(repository, publisher, historyClient, logger);
 
     [Fact]
     public async Task PublishFailure_LogsError_MentioningOutboxRetry()
@@ -53,7 +54,7 @@ public sealed class TaskServiceLoggingTests
         var repository = new FakeRepository();
         var logger = new CapturingLogger<TaskService>();
         var service = CreateService(
-            repository, new FailingPublisher(), new FakeSyncClient(), logger);
+            repository, new FailingPublisher(), new FakeHistoryClient(), logger);
 
         await service.CreateAsync("T", null, CancellationToken.None);
 
@@ -62,32 +63,29 @@ public sealed class TaskServiceLoggingTests
     }
 
     [Fact]
-    public async Task SyncFailure_LogsWarning_NotError()
-    {
-        var repository = new FakeRepository();
-        var logger = new CapturingLogger<TaskService>();
-        var service = CreateService(
-            repository, new FakePublisher(), new FailingSyncClient(), logger);
-
-        await service.CreateAsync("T", null, CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
-
-        Assert.Contains(logger.Records, r => r.Level == LogLevel.Warning);
-        // sync failure must not be logged as error: delivery is guaranteed via RabbitMQ
-        Assert.DoesNotContain(logger.Records,
-            r => r.Level == LogLevel.Error && r.Message.Contains("Sync listener"));
-    }
-
-    [Fact]
     public async Task SuccessfulOperation_LogsNoErrors()
     {
         var repository = new FakeRepository();
         var logger = new CapturingLogger<TaskService>();
         var service = CreateService(
-            repository, new FakePublisher(), new FakeSyncClient(), logger);
+            repository, new FakePublisher(), new FakeHistoryClient(), logger);
 
         await service.CreateAsync("T", null, CancellationToken.None);
-        await service.WaitForPendingNotificationsAsync(CancellationToken.None);
+
+        Assert.DoesNotContain(logger.Records, r => r.Level >= LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task FailedHistoryRead_IsNotSwallowed_AndLogsNothingMisleading()
+    {
+        // GetHistoryAsync is a synchronous call: a failure must propagate to the caller
+        // (the API answers 503). The service must not log it as a successful operation.
+        var logger = new CapturingLogger<TaskService>();
+        var service = CreateService(
+            new FakeRepository(), new FakePublisher(), new FailingHistoryClient(), logger);
+
+        await Assert.ThrowsAsync<ListenerUnavailableException>(
+            () => service.GetHistoryAsync(Guid.NewGuid(), CancellationToken.None));
 
         Assert.DoesNotContain(logger.Records, r => r.Level >= LogLevel.Error);
     }
@@ -98,9 +96,10 @@ public sealed class TaskServiceLoggingTests
             throw new InvalidOperationException("broker down");
     }
 
-    private sealed class FailingSyncClient : ISyncEventClient
+    private sealed class FailingHistoryClient : ITaskEventQueryClient
     {
-        public Task NotifyAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
-            throw new HttpRequestException("listener down");
+        public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(
+            Guid taskId, CancellationToken ct = default) =>
+            throw new ListenerUnavailableException("listener down");
     }
 }

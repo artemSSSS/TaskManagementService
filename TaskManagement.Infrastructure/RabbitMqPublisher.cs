@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
@@ -16,6 +16,9 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
 {
     internal const string QueueName = "task-events";
 
+    /// <summary>How long a best-effort publish may wait for the publisher lock.</summary>
+    private static readonly TimeSpan FastPathWait = TimeSpan.FromMilliseconds(500);
+
     private readonly ConnectionFactory _factory;
     private readonly ILogger<RabbitMqPublisher> _logger;
     private readonly SemaphoreSlim _publishLock = new(1, 1);
@@ -32,14 +35,34 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
             UserName = configuration["RabbitMq:User"] ?? "guest",
             Password = configuration["RabbitMq:Password"] ?? "guest",
             DispatchConsumersAsync = true,
-            RequestedHeartbeat = TimeSpan.FromSeconds(30)
+            RequestedHeartbeat = TimeSpan.FromSeconds(30),
+
+            // Bound each connect/handshake attempt: without this the client inherits
+            // the OS TCP timeout (tens of seconds on some platforms), so a dead broker
+            // would stall the write request far too long. Failing fast keeps the
+            // best-effort fast-path publish from delaying the user first, and the
+            // outbox dispatcher guarantees eventual delivery regardless.
+            RequestedConnectionTimeout = TimeSpan.FromSeconds(1),
+            HandshakeContinuationTimeout = TimeSpan.FromSeconds(1),
+            // The very first connect happens on the request thread, so it must not
+            // hold the publish lock for long either.
+            ContinuationTimeout = TimeSpan.FromSeconds(1)
         };
     }
 
-        /// <summary>Publishes an event with broker delivery confirmation (publisher confirms).</summary>
+    /// <summary>Publishes an event with broker delivery confirmation (publisher confirms).</summary>
     public async Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default)
     {
-        await _publishLock.WaitAsync(ct);
+        // Best-effort fast path. If the publisher is already busy — e.g. the outbox
+        // dispatcher is stuck retrying a connect against a dead broker — do not make
+        // the caller wait behind it: bail out quickly and let the outbox dispatcher
+        // deliver the event with retries.
+        if (!await _publishLock.WaitAsync(FastPathWait, ct))
+        {
+            throw new TimeoutException(
+                "RabbitMQ publisher is busy; delivery deferred to the outbox dispatcher");
+        }
+
         try
         {
             var channel = EnsureChannel();
@@ -77,8 +100,8 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
 
         _connection?.Dispose();
         _connection = _factory.CreateConnection();
-                _connection.ConnectionShutdown += (_, args) =>
-                    _logger.LogWarning("RabbitMQ connection shutdown: {Cause}", args.Cause);
+        _connection.ConnectionShutdown += (_, args) =>
+            _logger.LogWarning("RabbitMQ connection shutdown: {Cause}", args.Cause);
 
         _channel = _connection.CreateModel();
         _channel.ConfirmSelect();

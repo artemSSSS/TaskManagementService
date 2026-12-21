@@ -7,37 +7,27 @@ namespace TaskManagement.Application;
 /// <summary>
 /// Task management business logic.
 /// Task changes and their events are recorded in the database atomically (outbox),
-/// while best-effort notifications (RabbitMQ, synchronous listener) run
-/// after the commit and do not affect the success of the operation.
+/// and the events are delivered to subscribers asynchronously via the message queue,
+/// so a slow or unavailable subscriber never blocks the user's request.
+/// Reading a task's event history is a synchronous call: the caller needs the
+/// answer immediately and is told when the listener is unavailable.
 /// </summary>
 public sealed class TaskService : ITaskService
 {
     private readonly ITaskRepository _repository;
     private readonly ITaskEventPublisher _publisher;
-    private readonly ISyncEventClient _syncClient;
+    private readonly ITaskEventQueryClient _historyClient;
     private readonly ILogger<TaskService> _logger;
-
-    /// <summary>Number of background sync notifications not yet completed.</summary>
-    private int _pendingNotifications;
-
-    /// <summary>Waits for all background sync notifications to complete (for graceful shutdown).</summary>
-    public async Task WaitForPendingNotificationsAsync(CancellationToken ct)
-    {
-        while (Volatile.Read(ref _pendingNotifications) > 0 && !ct.IsCancellationRequested)
-        {
-            await Task.Delay(50, ct);
-        }
-    }
 
     public TaskService(
         ITaskRepository repository,
         ITaskEventPublisher publisher,
-        ISyncEventClient syncClient,
+        ITaskEventQueryClient historyClient,
         ILogger<TaskService> logger)
     {
         _repository = repository;
         _publisher = publisher;
-        _syncClient = syncClient;
+        _historyClient = historyClient;
         _logger = logger;
     }
 
@@ -46,6 +36,10 @@ public sealed class TaskService : ITaskService
 
     public Task<TaskItem?> GetByIdAsync(Guid id, CancellationToken ct) =>
         _repository.GetByIdAsync(id, ct);
+
+    /// <inheritdoc />
+    public Task<IReadOnlyList<TaskChangedEvent>> GetHistoryAsync(Guid id, CancellationToken ct) =>
+        _historyClient.GetHistoryAsync(id, ct);
 
     public async Task<TaskItem> CreateAsync(string title, string? description, CancellationToken ct)
     {
@@ -66,7 +60,7 @@ public sealed class TaskService : ITaskService
         return task;
     }
 
-        public async Task<TaskItem?> UpdateAsync(
+    public async Task<TaskItem?> UpdateAsync(
         Guid id,
         string? title,
         string? description,
@@ -123,9 +117,10 @@ public sealed class TaskService : ITaskService
     }
 
     /// <summary>
-    /// Saves the task change and the outbox event in a single transaction,
-    /// then performs best-effort event delivery to subscribers.
-    /// Undelivered events are re-sent by <see cref="OutboxDispatcher"/>.
+    /// Saves the task change and the outbox event in a single transaction, then makes a
+    /// single best-effort attempt to publish the event immediately.
+    /// Undelivered events are re-sent by <see cref="OutboxDispatcher"/>, so the event is
+    /// delivered exactly once (at-least-once) and only through the asynchronous channel.
     /// </summary>
     private async Task CommitWithEventAsync(TaskItem task, string eventType, CancellationToken ct)
     {
@@ -164,36 +159,6 @@ public sealed class TaskService : ITaskService
             // Return the message to the queue for redelivery by the dispatcher
             outboxMessage.DeliveredAt = null;
             await _repository.SaveChangesAsync(ct);
-        }
-
-        // The sync notification is a best-effort channel on top of the guaranteed
-        // RabbitMQ delivery. We don't wait for it: otherwise an unavailable
-        // listener would delay the user's HTTP response through all retries
-        // (up to the HttpClient timeout).
-        Interlocked.Increment(ref _pendingNotifications);
-        _ = NotifyListenerInBackgroundAsync(evt, task.Id);
-    }
-
-    /// <summary>
-    /// Sends the event to the listener outside the user request.
-    /// Errors are logged and affect nothing: delivery is guaranteed
-    /// via RabbitMQ and the outbox.
-    /// </summary>
-    private async Task NotifyListenerInBackgroundAsync(TaskChangedEvent evt, Guid taskId)
-    {
-        try
-        {
-            await _syncClient.NotifyAsync(evt, CancellationToken.None);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex,
-                "Sync listener notification failed for task {TaskId}; " +
-                "delivery is guaranteed via RabbitMQ, so this is non-critical", taskId);
-        }
-        finally
-        {
-            Interlocked.Decrement(ref _pendingNotifications);
         }
     }
 }
