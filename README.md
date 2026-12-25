@@ -417,9 +417,7 @@ than hidden. None affect the tested scenarios; each names the change that would 
    window (the row is now marked delivered *after* a successful publish, so a crash can only ever
    leave a row **pending**, which the dispatcher retries — never a row marked delivered but
    unpublished). Lower the interval (e.g. 1 s), or add LISTEN/NOTIFY or an in-process wake-up, to
-   shrink the latency; the interval and batch size are the two knobs. A full analysis of the design
-   space and how it scales to several dispatchers is in
-   [`docs/outbox-delivery-redesign.md`](docs/outbox-delivery-redesign.md).
+   shrink the latency; the interval and batch size are the two knobs.
 3. **Retries are fixed-interval, without backoff or a dead-letter queue.** The dispatcher re-tries
    every 5 s; a poison message (one that always fails to publish) is retried forever. `EventId`
    dedup makes delivery safe, but a poison message is never parked. Harden with exponential
