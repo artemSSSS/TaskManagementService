@@ -35,31 +35,34 @@ internal sealed class CapturingLogger<T> : ILogger<T>
 }
 
 /// <summary>
-/// Tests that failures are logged correctly: a failed publish of the asynchronous
-/// event (RabbitMQ) must produce an error and mention the outbox retry, while a
-/// successful operation logs no errors.
+/// Logging behavior of <see cref="TaskService"/>. Since the request is no longer the
+/// publisher, the write path does not log publish failures at all: it only records a
+/// pending outbox row, which cannot fail on its own. A failed publish is logged by the
+/// dispatcher (see OutboxDispatcherLoggingTests). What remains here: the happy path is
+/// quiet, and a failed synchronous history read propagates without a misleading log.
 /// </summary>
 public sealed class TaskServiceLoggingTests
 {
     private static TaskService CreateService(
         FakeRepository repository,
-        ITaskEventPublisher publisher,
         ITaskEventQueryClient historyClient,
         CapturingLogger<TaskService> logger) =>
-        new(repository, publisher, historyClient, logger);
+        new(repository, historyClient, logger);
 
     [Fact]
-    public async Task PublishFailure_LogsError_MentioningOutboxRetry()
+    public async Task WritePath_LogsNothing_EvenWhenTheBrokerWouldBeDown()
     {
+        // The request never touches RabbitMQ: it writes a pending outbox row and returns.
+        // There is no publish to fail, so no error may be logged here.
         var repository = new FakeRepository();
         var logger = new CapturingLogger<TaskService>();
-        var service = CreateService(
-            repository, new FailingPublisher(), new FakeHistoryClient(), logger);
+        var service = CreateService(repository, new FakeHistoryClient(), logger);
 
         await service.CreateAsync("T", null, CancellationToken.None);
 
-        Assert.Contains(logger.Records,
-            r => r.Level == LogLevel.Error && r.Message.Contains("outbox", StringComparison.OrdinalIgnoreCase));
+        Assert.Single(repository.Outbox);
+        Assert.Null(repository.Outbox[0].DeliveredAt);
+        Assert.DoesNotContain(logger.Records, r => r.Level >= LogLevel.Error);
     }
 
     [Fact]
@@ -67,8 +70,7 @@ public sealed class TaskServiceLoggingTests
     {
         var repository = new FakeRepository();
         var logger = new CapturingLogger<TaskService>();
-        var service = CreateService(
-            repository, new FakePublisher(), new FakeHistoryClient(), logger);
+        var service = CreateService(repository, new FakeHistoryClient(), logger);
 
         await service.CreateAsync("T", null, CancellationToken.None);
 
@@ -81,19 +83,12 @@ public sealed class TaskServiceLoggingTests
         // GetHistoryAsync is a synchronous call: a failure must propagate to the caller
         // (the API answers 503). The service must not log it as a successful operation.
         var logger = new CapturingLogger<TaskService>();
-        var service = CreateService(
-            new FakeRepository(), new FakePublisher(), new FailingHistoryClient(), logger);
+        var service = CreateService(new FakeRepository(), new FailingHistoryClient(), logger);
 
         await Assert.ThrowsAsync<ListenerUnavailableException>(
             () => service.GetHistoryAsync(Guid.NewGuid(), CancellationToken.None));
 
         Assert.DoesNotContain(logger.Records, r => r.Level >= LogLevel.Error);
-    }
-
-    private sealed class FailingPublisher : ITaskEventPublisher
-    {
-        public Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
-            throw new InvalidOperationException("broker down");
     }
 
     private sealed class FailingHistoryClient : ITaskEventQueryClient

@@ -7,7 +7,11 @@ namespace TaskManagement.Application;
 
 /// <summary>
 /// Guaranteed delivery of events from the outbox: a periodic background service
-/// that publishes all undelivered messages to RabbitMQ and marks them as delivered.
+/// that is the <b>only</b> publisher of task change events. On each cycle it claims
+/// a batch of pending messages and publishes them with publisher confirms, marking a
+/// message delivered only after the broker accepted it. Because claiming replaces the
+/// old "mark before publish" step, a message is never recorded as delivered before it
+/// actually is - the outbox stays the single source of truth.
 /// </summary>
 public sealed class OutboxDispatcher : BackgroundService
 {
@@ -50,31 +54,30 @@ public sealed class OutboxDispatcher : BackgroundService
         var outbox = scope.ServiceProvider.GetRequiredService<IOutboxRepository>();
         var publisher = scope.ServiceProvider.GetRequiredService<ITaskEventPublisher>();
 
-        // Atomic dequeue (SKIP LOCKED): the message is already marked as
-        // being processed, a parallel dispatcher will not pick it up.
-        var pending = await outbox.DequeueUndeliveredAsync(BatchSize, ct);
-        if (pending.Count == 0) return;
-
-        foreach (var message in pending)
+        // The repository claims the batch (FOR UPDATE SKIP LOCKED) and holds the row
+        // locks for the whole claim -> publish -> mark step, so parallel dispatchers
+        // never process the same message and a message is marked delivered only once
+        // the publish has actually succeeded.
+        await outbox.DispatchPendingAsync(BatchSize, async message =>
         {
+            var evt = System.Text.Json.JsonSerializer.Deserialize<TaskChangedEvent>(message.Payload);
+            if (evt is null)
+            {
+                _logger.LogWarning("Outbox message {Id} has invalid payload, skipping", message.Id);
+                return false; // cannot ever succeed: leave it pending (visible for repair)
+            }
+
             try
             {
-                var evt = System.Text.Json.JsonSerializer.Deserialize<TaskChangedEvent>(message.Payload);
-                if (evt is null)
-                {
-                    _logger.LogWarning("Outbox message {Id} has invalid payload, skipping", message.Id);
-                    continue;
-                }
-
                 await publisher.PublishAsync(evt, ct);
+                return true; // published -> the repository marks it delivered
             }
             catch (Exception ex)
             {
-                // Return to the queue for a retry on the next cycle
                 _logger.LogWarning(ex,
                     "Failed to dispatch outbox message {Id}, will retry", message.Id);
-                await outbox.MarkUndeliveredAsync(new[] { message.Id }, ct);
+                return false; // leave it pending for the next cycle
             }
-        }
+        }, ct);
     }
 }

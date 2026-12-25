@@ -7,26 +7,23 @@ namespace TaskManagement.Application;
 /// <summary>
 /// Task management business logic.
 /// Task changes and their events are recorded in the database atomically (outbox),
-/// and the events are delivered to subscribers asynchronously via the message queue,
-/// so a slow or unavailable subscriber never blocks the user's request.
+/// and the events are delivered to subscribers asynchronously by the outbox
+/// dispatcher, so a slow or unavailable subscriber never blocks the user's request.
 /// Reading a task's event history is a synchronous call: the caller needs the
 /// answer immediately and is told when the listener is unavailable.
 /// </summary>
 public sealed class TaskService : ITaskService
 {
     private readonly ITaskRepository _repository;
-    private readonly ITaskEventPublisher _publisher;
     private readonly ITaskEventQueryClient _historyClient;
     private readonly ILogger<TaskService> _logger;
 
     public TaskService(
         ITaskRepository repository,
-        ITaskEventPublisher publisher,
         ITaskEventQueryClient historyClient,
         ILogger<TaskService> logger)
     {
         _repository = repository;
-        _publisher = publisher;
         _historyClient = historyClient;
         _logger = logger;
     }
@@ -125,10 +122,11 @@ public sealed class TaskService : ITaskService
     }
 
     /// <summary>
-    /// Saves the task change and the outbox event in a single transaction, then makes a
-    /// single best-effort attempt to publish the event immediately.
-    /// Undelivered events are re-sent by <see cref="OutboxDispatcher"/>, so the event is
-    /// delivered exactly once (at-least-once) and only through the asynchronous channel.
+    /// Saves the task change and the outbox event in a single transaction. The event
+    /// is written <b>pending</b> (<see cref="OutboxMessage.DeliveredAt"/> is null) and
+    /// is published later by the outbox dispatcher - the request never touches the
+    /// broker. This is what makes the outbox the single source of truth: the change and
+    /// the intent to publish it commit atomically, or neither does.
     /// </summary>
     private async Task CommitWithEventAsync(TaskItem task, string eventType, CancellationToken ct)
     {
@@ -145,28 +143,10 @@ public sealed class TaskService : ITaskService
             EventType = eventType,
             Payload = JsonSerializer.Serialize(evt),
             CreatedAt = DateTime.UtcNow
+            // DeliveredAt stays null: the dispatcher will publish and mark it.
         };
 
         _repository.AddOutboxMessage(outboxMessage);
-
-        // Mark the outbox message as delivered and save everything in one
-        // transaction first: the dispatcher will only see the message if the
-        // fast publish fails.
-        outboxMessage.DeliveredAt = DateTime.UtcNow;
         await _repository.SaveChangesAsync(ct);
-
-        try
-        {
-            await _publisher.PublishAsync(evt, ct);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex,
-                "RabbitMQ publish failed for task {TaskId}; event will be retried via outbox", task.Id);
-
-            // Return the message to the queue for redelivery by the dispatcher
-            outboxMessage.DeliveredAt = null;
-            await _repository.SaveChangesAsync(ct);
-        }
     }
 }

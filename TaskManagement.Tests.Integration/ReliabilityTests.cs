@@ -22,8 +22,8 @@ public sealed class ReliabilityTests
         // 1. Kill the broker
         await _stack.RunComposeAsync("stop", "rabbitmq");
 
-        // Warm-up request: the first publish after the broker dies must wait for
-        // the connection timeout; measuring the cold request is not representative.
+        // Warm-up request: seeds a pending outbox row before the timed request so the
+        // measured create is not the first one to race the dispatcher's recovery path.
         await Http.CreateTaskAsync(_stack.Api, "Warmup", "Ignored");
 
         TaskDto task;

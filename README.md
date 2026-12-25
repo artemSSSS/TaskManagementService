@@ -165,19 +165,21 @@ Run a single test group:
 
 | Test file | What it verifies |
 |---|---|
-| `TaskServiceTests` | CRUD, partial updates, RabbitMQ failure doesn't break the operation, event stays in the outbox, a slow publisher doesn't delay the response, history reads delegate to the listener client |
+| `TaskServiceTests` | CRUD, partial updates, the request only writes a **pending** outbox row and never touches the broker, history reads delegate to the listener client |
 | `TaskServiceEdgeCaseTests` | missing-entity paths, repeated deletes, exact max-length and unicode titles, idempotent updates, event payload matches state at commit time, cancelled tokens |
-| `TaskServiceConcurrencyTests` | parallel creates/updates/deletes: no lost outbox messages, last-write-wins, exactly one delete winner, no deadlock with a slow publisher |
+| `TaskServiceConcurrencyTests` | parallel creates/updates/deletes: no lost outbox messages, last-write-wins, exactly one delete winner, writes never serialise behind the broker |
 | `TaskServiceConflictTests` | a lost database race becomes "not found" instead of an exception, and emits no event for the operation that was rolled back |
 | `TaskControllerTests` | HTTP status mapping: 201/200/204/400/404, 503 when the listener is unavailable, 404 vs 200-empty for history, pagination clamping (limit to 200, negative offset to 0), response shape |
-| `OutboxDispatcherTests` | delivery and marking, return to the queue on publish failure, broken payload doesn't block the loop, empty queue |
-| `OutboxDispatcherEdgeCaseTests` | batching, broker errors, cancellation, malformed payloads, repository failures |
+| `OutboxDispatcherTests` | claim → publish → mark: a message is marked delivered only after the publish succeeds, a failed publish leaves it pending for the next cycle, a broken payload doesn't block the loop, empty queue |
+| `OutboxDispatcherEdgeCaseTests` | batching (oldest-first), mixed success/failure within a batch, malformed payloads, retry across cycles, large backlogs, repository failures |
+| `MultiDispatcherTests` | horizontal scalability: with 1..16 dispatchers sharing one outbox every message is delivered **exactly once**; a failing dispatcher strands nothing (its rows stay pending and healthier ones pick them up); verified both against the repository contract and through several real `OutboxDispatcher` instances |
 | `EventSerializationTests` | lossless round-trip of the event payload (all event types and statuses) |
 | `EventStoreTests` / `EventStoreEdgeCaseTests` | 1000-event limit with exact eviction of the oldest, snapshot semantics, concurrent readers and writers, field fidelity |
 | `EventStoreIdempotencyTests` | at-least-once dedup keyed on `EventId`: a redelivery is rejected and not stored twice, distinct events of the same task are both kept, a rejected duplicate consumes no capacity, eviction forgets an id |
 | `TaskItemDomainTests` | stable numeric status values and the wire contract of the event payload (property names, unknown-field tolerance) |
 | `ContractValidationTests` | `[Required]`/`[StringLength]` present on contracts, nullable status for partial update, `TaskResponse` mapping |
-| `TaskServiceLoggingTests` | an error with the outbox-retry hint on a failed publish; no errors on the happy path; a history-read failure propagates (no misleading success log) |
+| `TaskServiceLoggingTests` | the write path logs nothing even when the broker would be down (the request never publishes); a history-read failure propagates (no misleading success log) |
+| `OutboxCancellationReproTests` | regression for the original lost-event bug: a request cancelled before *or* after the commit never leaves a row marked delivered (the write only records a pending row), and the dispatcher still picks it up and delivers it |
 
 ## Integration tests (automated end-to-end)
 
@@ -273,11 +275,11 @@ TEST_CASES.md still documents the same scenarios as manual commands
 ## Architecture
 
 - **TaskManagement.Domain** — pure entities: `TaskItem`, `OutboxMessage`, `TaskChangedEvent` (each event carries a unique `EventId`, the idempotency key). Depends on nothing.
-- **TaskManagement.Application** — repository interfaces, `TaskService` business logic, background `OutboxDispatcher` (guaranteed delivery), the `ITaskEventQueryClient` port for synchronous history reads, `PagedResult<T>` for paginated reads. Depends only on Domain + DI/Logging abstractions.
-- **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository` with a paged query, `EfOutboxRepository` with `FOR UPDATE SKIP LOCKED`), reliable `RabbitMqPublisher` (sets `MessageId = EventId`), HTTP client `ListenerEventClient` (read-only, synchronous), EF migrations (including an index on `Tasks.CreatedAt` for the ordered paged list).
-- **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry.
+- **TaskManagement.Application** — repository interfaces, `TaskService` business logic, background `OutboxDispatcher` (guaranteed delivery, the **only** publisher of events), the `ITaskEventQueryClient` port for synchronous history reads, `PagedResult<T>` for paginated reads. Depends only on Domain + DI/Logging abstractions.
+- **TaskManagement.Infrastructure** — implementations: EF Core (`EfTaskRepository` with a paged query, `EfOutboxRepository` claiming pending rows with `FOR UPDATE SKIP LOCKED` and marking them delivered after a successful publish, all inside one transaction), reliable `RabbitMqPublisher` (sets `MessageId = EventId`), HTTP client `ListenerEventClient` (read-only, synchronous), EF migrations (including an index on `Tasks.CreatedAt` for the ordered paged list).
+- **TaskManagement.Api** — controllers, DataAnnotations validation, global exception handler (ProblemDetails), healthchecks, OpenTelemetry, the hosted `OutboxDispatcher`.
 - **TaskEventsListener** — a separate service: RabbitMQ consumer (manual ack, auto-reconnect, **idempotent** — deduplicates redeliveries by `EventId`), read-only REST endpoints for the synchronous history query, bounded in-memory EventStore (max 1000 events).
-- **TaskManagement.Tests** — 101 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, delivery failure, history reads and concurrency-conflict scenarios), `OutboxDispatcher` (guaranteed delivery and retries), event payload serialization, the listener's `EventStore` (memory bound, thread safety, idempotent dedup), API controllers and contracts (validation attributes, status mapping including 503/404, pagination clamping, DTO shape).
+- **TaskManagement.Tests** — 115 unit tests with no external dependencies: `TaskService` (CRUD, partial updates, pending-outbox semantics, history reads and concurrency-conflict scenarios), `OutboxDispatcher` (claim/publish/mark, retries, multi-dispatcher exactly-once scalability), event payload serialization, the listener's `EventStore` (memory bound, thread safety, idempotent dedup), API controllers and contracts (validation attributes, status mapping including 503/404, pagination clamping, DTO shape).
 - **TaskManagement.Tests.Integration** — 80 end-to-end tests running against a real docker compose stack managed by a shared xUnit fixture: CRUD flows (including the synchronous history read), pagination, redelivery/idempotency (events published straight to the broker), request validation and routing edge cases, failure injection (RabbitMQ / listener killed mid-run), concurrency races through HTTP, and a load suite (throughput, bursts, soak, and a high-load p99 curve across concurrency levels).
 
 ## Inter-service communication: what is synchronous and what is asynchronous
@@ -326,12 +328,22 @@ In short: **fire-and-forget writes are asynchronous (decoupled, eventual, at-lea
 
 1. **Transactional Outbox.** Every event is written to the `OutboxMessages` table in the same
    transaction as the task change. The commit is either atomic together with the event, or doesn't happen at all.
-2. **Guaranteed delivery (at-least-once).** The background `OutboxDispatcher` every 5 seconds
-   atomically dequeues undelivered messages (`UPDATE ... FOR UPDATE SKIP LOCKED` — no races
-   and no duplicates between instances) and publishes them to RabbitMQ with **publisher confirms**.
-3. **No duplicates when the broker is healthy.** Fast publication happens immediately; the outbox
-   row is marked delivered in the same transaction — the dispatcher will never see it. If the
-   fast publish fails, the row goes back to the queue and is retried.
+2. **The dispatcher is the only publisher (relay poller).** A write request never contacts the
+   broker: it just records a **pending** outbox row (`DeliveredAt` stays null). The background
+   `OutboxDispatcher` every 5 seconds claims a batch of pending rows
+   (`SELECT ... WHERE DeliveredAt IS NULL ORDER BY CreatedAt FOR UPDATE SKIP LOCKED`), publishes
+   each to RabbitMQ with **publisher confirms**, and marks a row delivered **only after** the
+   publish succeeded — all while holding the row locks, in one transaction. Several dispatchers
+   (one per pod) can run at once: the claim is exclusive, so each message is delivered exactly
+   once with no coordination. See `MultiDispatcherTests`.
+3. **No lost events, and no "delivered but never published" row.** Because the delivered mark is
+   written *after* the successful publish (never before), there is no window in which a row is
+   recorded as delivered while the event was not actually sent. If publishing fails the row stays
+   pending and the next cycle retries it; if the request is cancelled the row is already committed
+   (pending) or not written at all — either way it is never left in a half-delivered state. This
+   is the fix for the original bug, where the row was marked delivered *before* the publish and a
+   cancelled compensating write left it "delivered" and invisible to the dispatcher forever
+   (`OutboxCancellationReproTests`).
 4. **Resilient RabbitMQ client with a bounded connect.** Lazy reconnect after a disconnect
    (the service doesn't die at startup and doesn't stop working forever), 30s heartbeat, confirm
    on every publish. Connect/handshake attempts are explicitly bounded (`RequestedConnectionTimeout`,
@@ -347,15 +359,13 @@ In short: **fire-and-forget writes are asynchronous (decoupled, eventual, at-lea
    ordered newest-first by `CreatedAt` (tie-broken by `Id` so a page boundary is stable) — the
    `CreatedAt` column is indexed, so a growing table is never fully loaded or sorted on every
    request, and a client cannot ask for an unbounded page.
-7. **Writes are decoupled from subscribers, and the fast path is bounded.** Task changes never wait
-   for the listener: the event is persisted in the outbox and published in the background. The
-   in-request publish is strictly best-effort — it acquires the publisher lock with a short timeout
-   (500 ms), so a request never queues behind the background dispatcher retrying against a dead
-   broker; on contention the event is simply delivered by the outbox dispatcher. With the listener
-   or the broker down the API still answers quickly and nothing is lost (see the next section for
-   why writes are asynchronous and reads are not).
+7. **Writes are fully decoupled from subscribers.** A task change never touches RabbitMQ and never
+   waits for the listener: the request only commits a pending outbox row and returns. A slow or dead
+   broker therefore cannot slow the write path at all — there is no best-effort in-request publish to
+   contend on. Delivery happens later, off the request, via the dispatcher.
 8. **Delivery failure doesn't affect the business operation.** If RabbitMQ or the listener is
-   unavailable, the user request still completes successfully — the event just waits its turn in the outbox.
+   unavailable, the user request still completes successfully — the event just waits its turn in
+   the outbox until the dispatcher can publish it.
 9. **EF migrations instead of EnsureCreated.** The DB schema is versioned (`Database.Migrate()` at startup).
 10. **Healthchecks** at `/health`: the API checks PostgreSQL availability, the listener — RabbitMQ state.
 11. **Observability**: structured logging in both services, OpenTelemetry traces with service names.
@@ -371,8 +381,8 @@ In short: **fire-and-forget writes are asynchronous (decoupled, eventual, at-lea
 | Item | Unit tests | Integration tests (TaskManagement.Tests.Integration) |
 |---|---|---|
 | 1. Transactional outbox | `TaskServiceTests` | TC-7 |
-| 2. Guaranteed delivery (at-least-once) | `OutboxDispatcherTests` | TC-7, TC-8 |
-| 3. No duplicates with a healthy broker | `OutboxDispatcherTests` | TC-5 |
+| 2. Dispatcher-only publishing (relay poller) | `OutboxDispatcherTests`, `MultiDispatcherTests` | TC-7, TC-8 |
+| 3. No lost / no "delivered-but-unpublished" rows | `OutboxCancellationReproTests`, `OutboxDispatcherTests`, `MultiDispatcherTests` | TC-5, TC-7 |
 | 4. Resilient RabbitMQ client | — | TC-7 |
 | 5. Idempotent consumer (manual ack / reconnect) | `EventStoreIdempotencyTests` | TC-7, TC-8, TC-14 |
 | 6. Paged, indexed list reads | `TaskControllerTests` | TC-12, `PaginationTests` |
@@ -400,12 +410,16 @@ than hidden. None affect the tested scenarios; each names the change that would 
    load. This is why the store is sized and why the dedup window equals its capacity. Harden by
    persisting events (its own PostgreSQL table or a durable log) and deriving `GetByTaskId`
    from that store; the dedup key (`EventId`) and the read API stay the same.
-2. **A crash between the outbox commit and the publish leaves a message stuck.** In the fast
-   path the row is persisted with `DeliveredAt` set *before* contacting the broker; if the
-   process dies in that window the event is not published and the dispatcher will not retry it.
-   This is the classic at-most-once window inside an at-least-once system. Harden with a lease:
-   leave `DeliveredAt` null on write and have the dispatcher claim rows older than a few seconds
-   (`SKIP LOCKED`), or add a `DispatchedAt` in-flight column reconciled on startup.
+2. **Delivery is not immediate — it waits for the next poll.** With the dispatcher as the only
+   publisher there is no in-request publish, so an event typically reaches the broker within one
+   polling interval (5 s) rather than instantly. This is the price of making the request never
+   touch the broker and of the "mark only after publish" ordering that closed the old lost-event
+   window (the row is now marked delivered *after* a successful publish, so a crash can only ever
+   leave a row **pending**, which the dispatcher retries — never a row marked delivered but
+   unpublished). Lower the interval (e.g. 1 s), or add LISTEN/NOTIFY or an in-process wake-up, to
+   shrink the latency; the interval and batch size are the two knobs. A full analysis of the design
+   space and how it scales to several dispatchers is in
+   [`docs/outbox-delivery-redesign.md`](docs/outbox-delivery-redesign.md).
 3. **Retries are fixed-interval, without backoff or a dead-letter queue.** The dispatcher re-tries
    every 5 s; a poison message (one that always fails to publish) is retried forever. `EventId`
    dedup makes delivery safe, but a poison message is never parked. Harden with exponential

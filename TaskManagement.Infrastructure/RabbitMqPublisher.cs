@@ -16,8 +16,13 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
 {
     internal const string QueueName = "task-events";
 
-    /// <summary>How long a best-effort publish may wait for the publisher lock.</summary>
-    private static readonly TimeSpan FastPathWait = TimeSpan.FromMilliseconds(500);
+    /// <summary>
+    /// How long a publish may wait for the publisher lock. The outbox dispatcher is the
+    /// only caller, so this normally never contends; the bound exists so that one publish
+    /// stuck reconnecting to a dead broker cannot block the dispatcher's whole batch
+    /// indefinitely - it fails fast and the message is retried on the next cycle.
+    /// </summary>
+    private static readonly TimeSpan PublishLockWait = TimeSpan.FromMilliseconds(500);
 
     private readonly ConnectionFactory _factory;
     private readonly ILogger<RabbitMqPublisher> _logger;
@@ -39,12 +44,12 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
 
             // Bound each connect/handshake attempt: without this the client inherits
             // the OS TCP timeout (tens of seconds on some platforms), so a dead broker
-            // would stall the write request far too long. Failing fast keeps the
-            // best-effort fast-path publish from delaying the user first, and the
-            // outbox dispatcher guarantees eventual delivery regardless.
+            // would stall the dispatcher cycle far too long. Failing fast lets the
+            // publish throw quickly and the message stay pending for the next retry;
+            // the outbox guarantees eventual delivery regardless.
             RequestedConnectionTimeout = TimeSpan.FromSeconds(1),
             HandshakeContinuationTimeout = TimeSpan.FromSeconds(1),
-            // The very first connect happens on the request thread, so it must not
+            // The very first connect happens on the publish thread, so it must not
             // hold the publish lock for long either.
             ContinuationTimeout = TimeSpan.FromSeconds(1)
         };
@@ -53,14 +58,14 @@ public sealed class RabbitMqPublisher : ITaskEventPublisher, IDisposable
     /// <summary>Publishes an event with broker delivery confirmation (publisher confirms).</summary>
     public async Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default)
     {
-        // Best-effort fast path. If the publisher is already busy — e.g. the outbox
-        // dispatcher is stuck retrying a connect against a dead broker — do not make
-        // the caller wait behind it: bail out quickly and let the outbox dispatcher
-        // deliver the event with retries.
-        if (!await _publishLock.WaitAsync(FastPathWait, ct))
+        // The outbox dispatcher is the only caller, so the lock rarely contends. It is
+        // still bounded so that a publish stuck reconnecting to a dead broker cannot
+        // block the rest of the batch: on timeout we throw, the repository leaves the
+        // message pending, and the next cycle retries it.
+        if (!await _publishLock.WaitAsync(PublishLockWait, ct))
         {
             throw new TimeoutException(
-                "RabbitMQ publisher is busy; delivery deferred to the outbox dispatcher");
+                "RabbitMQ publisher is busy; the outbox dispatcher will retry this message");
         }
 
         try

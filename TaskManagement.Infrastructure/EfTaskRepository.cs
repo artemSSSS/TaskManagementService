@@ -46,15 +46,6 @@ public sealed class EfTaskRepository : ITaskRepository
 
     public void AddOutboxMessage(OutboxMessage message) => _db.OutboxMessages.Add(message);
 
-    public void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages)
-    {
-        var now = DateTime.UtcNow;
-        foreach (var message in messages)
-        {
-            message.DeliveredAt = now;
-        }
-    }
-
     /// <summary>
     /// Saves changes, translating persistence concurrency conflicts into the
     /// application-level <see cref="TaskConflictException"/>, so that business
@@ -80,9 +71,11 @@ public sealed class EfTaskRepository : ITaskRepository
 }
 
 /// <summary>
-/// Outbox repository for the background dispatcher. Dequeuing uses raw SQL
-/// with FOR UPDATE SKIP LOCKED (PostgreSQL): locked messages are never dequeued
-/// in parallel, so the dispatcher never duplicates TaskService's fast publish.
+/// Outbox repository for the background dispatcher. The dispatcher is the only
+/// publisher: it claims pending rows with <c>FOR UPDATE SKIP LOCKED</c> and marks
+/// them delivered only after a successful publish. The claim, the publish and the
+/// mark all run inside one transaction, so a concurrent dispatcher skips the rows
+/// this one has locked - two dispatchers never publish the same message.
 /// </summary>
 public sealed class EfOutboxRepository : IOutboxRepository
 {
@@ -90,30 +83,57 @@ public sealed class EfOutboxRepository : IOutboxRepository
 
     public EfOutboxRepository(AppDbContext db) => _db = db;
 
-    public async Task<IReadOnlyList<OutboxMessage>> DequeueUndeliveredAsync(int batch, CancellationToken ct)
+    public async Task<int> DispatchPendingAsync(
+        int batch,
+        Func<OutboxMessage, Task<bool>> dispatch,
+        CancellationToken ct)
     {
-        // Atomically mark the selection as in-flight and fetch it in a single SQL statement.
-        var rows = await _db.OutboxMessages
+        // One transaction for the whole claim -> publish -> mark step. If the process
+        // dies mid-way the transaction rolls back, the rows stay pending, and the next
+        // cycle retries them - never a half-delivered state.
+        await using var tx = await _db.Database.BeginTransactionAsync(ct);
+
+        // FOR UPDATE SKIP LOCKED: rows already locked by another dispatcher are skipped,
+        // so the batch is disjoint from any other dispatcher's batch.
+        var claimed = await _db.OutboxMessages
             .FromSqlInterpolated($"""
-                UPDATE "OutboxMessages"
-                SET "DeliveredAt" = {DateTime.UtcNow}
-                WHERE "Id" IN (
-                    SELECT "Id" FROM "OutboxMessages"
-                    WHERE "DeliveredAt" IS NULL
-                    ORDER BY "CreatedAt"
-                    FOR UPDATE SKIP LOCKED
-                    LIMIT {batch})
-                RETURNING "Id", "Payload", "EventType", "CreatedAt", "DeliveredAt"
+                SELECT "Id", "Payload", "EventType", "CreatedAt", "DeliveredAt"
+                FROM "OutboxMessages"
+                WHERE "DeliveredAt" IS NULL
+                ORDER BY "CreatedAt"
+                FOR UPDATE SKIP LOCKED
+                LIMIT {batch}
                 """)
             .AsNoTracking()
             .ToListAsync(ct);
 
-        await _db.SaveChangesAsync(ct);
-        return rows;
-    }
+        var delivered = 0;
+        foreach (var message in claimed)
+        {
+            bool ok;
+            try
+            {
+                ok = await dispatch(message);
+            }
+            catch
+            {
+                ok = false; // leave it pending: the next cycle retries it
+            }
 
-    public Task MarkUndeliveredAsync(IEnumerable<Guid> ids, CancellationToken ct) =>
-        _db.OutboxMessages
-            .Where(x => ids.Contains(x.Id))
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.DeliveredAt, (DateTime?)null), ct);
+            if (!ok) continue;
+
+            // Mark delivered only AFTER the publish succeeded. The row is still locked
+            // by this transaction, so the UPDATE cannot race another dispatcher.
+            await _db.Database.ExecuteSqlInterpolatedAsync(
+                $"""
+                UPDATE "OutboxMessages" SET "DeliveredAt" = {DateTime.UtcNow}
+                WHERE "Id" = {message.Id}
+                """,
+                ct);
+            delivered++;
+        }
+
+        await tx.CommitAsync(ct);
+        return delivered;
+    }
 }

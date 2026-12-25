@@ -12,17 +12,15 @@ public sealed class TaskServiceEdgeCaseTests
 {
     private static TaskService CreateService(
         FakeRepository repository,
-        ITaskEventPublisher publisher,
         ITaskEventQueryClient historyClient) =>
-        new(repository, publisher, historyClient, NullLogger<TaskService>.Instance);
+        new(repository, historyClient, NullLogger<TaskService>.Instance);
 
-    private static (TaskService service, FakeRepository repo, FakePublisher publisher, FakeHistoryClient history)
+    private static (TaskService service, FakeRepository repo, FakeHistoryClient history)
         CreateAll()
     {
         var repo = new FakeRepository();
-        var publisher = new FakePublisher();
         var historyClient = new FakeHistoryClient();
-        return (CreateService(repo, publisher, historyClient), repo, publisher, historyClient);
+        return (CreateService(repo, historyClient), repo, historyClient);
     }
 
     // ---------- boundary values ----------
@@ -35,7 +33,7 @@ public sealed class TaskServiceEdgeCaseTests
     {
         // NOTE: validation is an API-contract concern (data annotations).
         // The service stores whatever it is given; the API layer rejects invalid titles with 400.
-        var (service, repo, _, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
 
         var task = await service.CreateAsync(title, null, CancellationToken.None);
 
@@ -46,7 +44,7 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task Create_ExactMaxLengthTitle_IsStoredIntact()
     {
-        var (service, repo, _, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var title = new string('x', 200); // exact boundary
 
         var task = await service.CreateAsync(title, null, CancellationToken.None);
@@ -58,22 +56,21 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task Create_UnicodeAndEmoji_TitleIsPreserved()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var title = "Задача 🚀 ünicode 中文";
 
         var task = await service.CreateAsync(title, null, CancellationToken.None);
 
         Assert.Equal(title, task.Title);
-        Assert.Equal(title, publisher.Events.Single().Title);
+        Assert.Equal(title, repo.OutboxEvents().Single().Title);
     }
 
     [Fact]
     public async Task Update_AllFieldsNull_ChangesNothingExceptTimestamp()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var task = await service.CreateAsync("Keep me", "original", CancellationToken.None);
         var updatedAtBefore = task.UpdatedAt;
-        publisher.Events.Clear();
 
         var result = await service.UpdateAsync(task.Id, null, null, null, CancellationToken.None);
 
@@ -83,13 +80,13 @@ public sealed class TaskServiceEdgeCaseTests
         Assert.Equal(UserTaskStatus.New, result.Status);
         Assert.True(result.UpdatedAt >= updatedAtBefore);
         // an update event is still emitted even for a no-op update
-        Assert.Equal("Updated", publisher.Events.Single().EventType);
+        Assert.Equal("Updated", repo.OutboxEvents().Last().EventType);
     }
 
     [Fact]
     public async Task Update_StatusToEveryEnumValue_IsAccepted()
     {
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
 
         foreach (var status in Enum.GetValues<UserTaskStatus>())
         {
@@ -105,21 +102,21 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task Update_SameStatusTwice_IsIdempotentAndStillEvents()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var task = await service.CreateAsync("T", null, CancellationToken.None);
 
         await service.UpdateAsync(task.Id, null, null, UserTaskStatus.InProgress, CancellationToken.None);
         await service.UpdateAsync(task.Id, null, null, UserTaskStatus.InProgress, CancellationToken.None);
 
         // every update produces an event: subscribers may rely on the stream, not just the final state
-        Assert.Equal(2, publisher.Events.Count(e => e.EventType == "Updated"));
+        Assert.Equal(2, repo.OutboxEvents().Count(e => e.EventType == "Updated"));
     }
 
     [Fact]
     public async Task Update_ToDone_ThenBackToInProgress_IsAllowed()
     {
         // no state machine: any transition is legal (documented behavior)
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
         var task = await service.CreateAsync("T", null, CancellationToken.None);
 
         await service.UpdateAsync(task.Id, null, null, UserTaskStatus.Done, CancellationToken.None);
@@ -133,12 +130,12 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task EventPayload_MatchesTaskState_AtCommitTime()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var task = await service.CreateAsync("Event title", null, CancellationToken.None);
 
         await service.UpdateAsync(task.Id, "New title", null, UserTaskStatus.Done, CancellationToken.None);
 
-        var updated = publisher.Events.Single(e => e.EventType == "Updated");
+        var updated = repo.OutboxEvents().Single(e => e.EventType == "Updated");
         Assert.Equal(task.Id, updated.TaskId);
         Assert.Equal("New title", updated.Title);
         Assert.Equal(UserTaskStatus.Done, updated.Status);
@@ -147,13 +144,12 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task Delete_PreservesTaskTitleAndId_InDeletedEvent()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var task = await service.CreateAsync("Doomed", null, CancellationToken.None);
-        publisher.Events.Clear();
 
         await service.DeleteAsync(task.Id, CancellationToken.None);
 
-        var evt = publisher.Events.Single();
+        var evt = repo.OutboxEvents().Last();
         Assert.Equal("Deleted", evt.EventType);
         Assert.Equal(task.Id, evt.TaskId);
         Assert.Equal("Doomed", evt.Title);
@@ -164,7 +160,7 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task Create_GeneratesUniqueIds_ForConcurrentCalls()
     {
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
 
         var tasks = await Task.WhenAll(Enumerable.Range(0, 50)
             .Select(_ => service.CreateAsync("parallel", null, CancellationToken.None)));
@@ -175,13 +171,13 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task OccurredAt_IsUtcAndNotInTheFuture()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
 
         var before = DateTime.UtcNow.AddSeconds(-1);
         await service.CreateAsync("T", null, CancellationToken.None);
         var after = DateTime.UtcNow.AddSeconds(1);
 
-        var occurredAt = publisher.Events.Single().OccurredAt;
+        var occurredAt = repo.OutboxEvents().Single().OccurredAt;
         Assert.InRange(occurredAt, before, after);
     }
 
@@ -191,7 +187,7 @@ public sealed class TaskServiceEdgeCaseTests
     public async Task SaveChangesFailure_OnCreate_PropagatesToCaller()
     {
         var repo = new ThrowingSaveRepository();
-        var service = CreateService(repo, new FakePublisher(), new FakeHistoryClient());
+        var service = CreateService(repo, new FakeHistoryClient());
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => service.CreateAsync("T", null, CancellationToken.None));
@@ -200,7 +196,7 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task GetPage_WhenRepositoryEmpty_ReturnsEmptyPage_NotNull()
     {
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
 
         var result = await service.GetPageAsync(0, ITaskService.DefaultPageSize, CancellationToken.None);
 
@@ -212,7 +208,7 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task GetById_GuidEmpty_ReturnsNull()
     {
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
 
         var result = await service.GetByIdAsync(Guid.Empty, CancellationToken.None);
 
@@ -222,20 +218,20 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task Delete_Twice_SecondReturnsFalse()
     {
-        var (service, _, publisher, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         var task = await service.CreateAsync("T", null, CancellationToken.None);
 
         Assert.True(await service.DeleteAsync(task.Id, CancellationToken.None));
         Assert.False(await service.DeleteAsync(task.Id, CancellationToken.None));
 
         // exactly one "Deleted" event, not two
-        Assert.Single(publisher.Events.Where(e => e.EventType == "Deleted"));
+        Assert.Single(repo.OutboxEvents().Where(e => e.EventType == "Deleted"));
     }
 
     [Fact]
     public async Task Update_ThenGetById_ReturnsSameState()
     {
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
         var task = await service.CreateAsync("T", null, CancellationToken.None);
 
         await service.UpdateAsync(
@@ -257,7 +253,7 @@ public sealed class TaskServiceEdgeCaseTests
         // EF Core repositories throw OperationCanceledException here. What the
         // service must guarantee regardless: a cancelled call never leaves
         // half-written state in the repository.
-        var (service, repo, _, _) = CreateAll();
+        var (service, repo, _) = CreateAll();
         using var cts = new CancellationTokenSource();
         cts.Cancel();
 
@@ -281,7 +277,7 @@ public sealed class TaskServiceEdgeCaseTests
     [Fact]
     public async Task GetHistory_WhenListenerReturnsEmpty_ReturnsEmptyList()
     {
-        var (service, _, _, _) = CreateAll();
+        var (service, _, _) = CreateAll();
 
         var history = await service.GetHistoryAsync(Guid.NewGuid(), CancellationToken.None);
 
@@ -295,7 +291,7 @@ public sealed class TaskServiceEdgeCaseTests
         // the synchronous read must surface the failure (the API maps it to 503)
         // rather than silently returning an empty history
         var service = new TaskService(
-            new FakeRepository(), new FakePublisher(), new FailingHistoryClient(),
+            new FakeRepository(), new FailingHistoryClient(),
             NullLogger<TaskService>.Instance);
 
         await Assert.ThrowsAsync<ListenerUnavailableException>(

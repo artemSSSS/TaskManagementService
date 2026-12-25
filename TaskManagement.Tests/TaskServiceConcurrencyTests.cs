@@ -12,15 +12,14 @@ public sealed class TaskServiceConcurrencyTests
 {
     private static TaskService CreateService(
         ITaskRepository repository,
-        ITaskEventPublisher publisher,
         ITaskEventQueryClient historyClient) =>
-        new(repository, publisher, historyClient, NullLogger<TaskService>.Instance);
+        new(repository, historyClient, NullLogger<TaskService>.Instance);
 
     [Fact]
     public async Task ParallelCreate_EveryOperationProducesExactlyOneOutboxMessage()
     {
         var repository = new FakeRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
+        var service = CreateService(repository, new FakeHistoryClient());
 
         const int parallelism = 32;
         await Task.WhenAll(Enumerable.Range(0, parallelism)
@@ -29,14 +28,15 @@ public sealed class TaskServiceConcurrencyTests
         Assert.Equal(parallelism, repository.Items.Count);
         // no lost outbox messages under contention
         Assert.Equal(parallelism, repository.Outbox.Count);
-        Assert.All(repository.Outbox, m => Assert.NotNull(m.DeliveredAt));
+        // and every one of them is pending (the dispatcher will publish them)
+        Assert.All(repository.Outbox, m => Assert.Null(m.DeliveredAt));
     }
 
     [Fact]
     public async Task ParallelUpdate_SameTask_LastWriteWins_NoCorruption()
     {
         var repository = new FakeRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
+        var service = CreateService(repository, new FakeHistoryClient());
         var task = await service.CreateAsync("shared", null, CancellationToken.None);
 
         // concurrent updates of the same task with different titles
@@ -57,7 +57,7 @@ public sealed class TaskServiceConcurrencyTests
         // SynchronizedRepository models a real database under concurrency:
         // exactly one caller can win the delete race.
         var repository = new SynchronizedRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
+        var service = CreateService(repository, new FakeHistoryClient());
         var task = await service.CreateAsync("t", null, CancellationToken.None);
 
         var results = await Task.WhenAll(Enumerable.Range(0, 5)
@@ -74,7 +74,7 @@ public sealed class TaskServiceConcurrencyTests
         // the synchronized repository behaves like a single-connection database,
         // so parallel create->update->delete chains must produce exact event accounting
         var repository = new SynchronizedRepository();
-        var service = CreateService(repository, new FakePublisher(), new FakeHistoryClient());
+        var service = CreateService(repository, new FakeHistoryClient());
 
         const int chains = 20;
         var tasks = Enumerable.Range(0, chains).Select(_ => Task.Run(async () =>
@@ -92,20 +92,20 @@ public sealed class TaskServiceConcurrencyTests
     }
 
     [Fact]
-    public async Task PublisherDeadlockFree_UnderHighConcurrency()
+    public async Task ParallelWrites_DoNotSerialiseBehindTheBroker()
     {
-        // a publisher with an artificial delay: concurrent publishes must all complete
+        // With the dispatcher as the only publisher, a request never touches RabbitMQ,
+        // so a slow broker cannot make writes queue up: parallel creates must stay fast.
         var repository = new FakeRepository();
-        var publisher = new DelayedPublisher(TimeSpan.FromMilliseconds(10));
-        var service = CreateService(repository, publisher, new FakeHistoryClient());
+        var service = CreateService(repository, new FakeHistoryClient());
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         await Task.WhenAll(Enumerable.Range(0, 50)
             .Select(_ => service.CreateAsync("d", null, CancellationToken.None)));
         sw.Stop();
 
-        Assert.Equal(50, publisher.Events.Count);
-        // generous margin, but catches full serialization deadlocks
+        Assert.Equal(50, repository.Outbox.Count);
+        // no broker in the write path: the only cost is the in-memory write
         Assert.True(sw.ElapsedMilliseconds < 5000);
     }
 
@@ -156,24 +156,6 @@ public sealed class TaskServiceConcurrencyTests
             lock (_lock) { _outbox.Add(message); }
         }
 
-        public void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages) { }
-
         public Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
-    }
-
-    /// <summary>Publisher with a small delay per publish (simulates broker latency).</summary>
-    private sealed class DelayedPublisher : ITaskEventPublisher
-    {
-        private readonly TimeSpan _delay;
-        public List<TaskChangedEvent> Events { get; } = new();
-        private readonly object _lock = new();
-
-        public DelayedPublisher(TimeSpan delay) => _delay = delay;
-
-        public async Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default)
-        {
-            await Task.Delay(_delay, ct);
-            lock (_lock) { Events.Add(evt); }
-        }
     }
 }

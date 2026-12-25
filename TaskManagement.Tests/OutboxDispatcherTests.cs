@@ -5,56 +5,85 @@ using TaskManagement.Domain;
 
 namespace TaskManagement.Tests;
 
-/// <summary>In-memory stub of the outbox repository.</summary>
-public sealed class FakeOutboxRepository : IOutboxRepository
+/// <summary>
+/// In-memory stub of the outbox repository that mimics the real SQL semantics:
+/// claiming a batch is atomic (a lock stands in for FOR UPDATE SKIP LOCKED) and holds
+/// the rows until the callback has run, so parallel dispatchers never take the same
+/// message. A message is marked delivered only after its callback returned true.
+/// </summary>
+public class FakeOutboxRepository : IOutboxRepository
 {
+    private readonly object _gate = new();
+    private readonly HashSet<Guid> _inFlight = new();
+
     public List<OutboxMessage> Messages { get; } = new();
-    public List<Guid> UndeliveredMarkedCount { get; } = new();
-    public bool ThrowOnDequeue { get; set; }
+    public List<Guid> DeliveredMarked { get; } = new();
+    public bool ThrowOnClaim { get; set; }
 
-    public Task<IReadOnlyList<OutboxMessage>> DequeueUndeliveredAsync(int batch, CancellationToken ct)
+    /// <summary>Per-message publish attempts observed by the repository (for diagnostics).</summary>
+    public int ClaimCalls { get; private set; }
+
+    public async Task<int> DispatchPendingAsync(
+        int batch,
+        Func<OutboxMessage, Task<bool>> dispatch,
+        CancellationToken ct)
     {
-        if (ThrowOnDequeue) throw new InvalidOperationException("DB unavailable");
-
-        var batchList = Messages
-            .Where(x => x.DeliveredAt == null)
-            .OrderBy(x => x.CreatedAt)
-            .Take(batch)
-            .ToList();
-
-        foreach (var message in batchList)
+        List<OutboxMessage> claimed;
+        lock (_gate)
         {
-            message.DeliveredAt = DateTime.UtcNow; // simulate "marked as in-flight"
+            if (ThrowOnClaim) throw new InvalidOperationException("DB unavailable");
+            ClaimCalls++;
+
+            claimed = Messages
+                .Where(x => x.DeliveredAt == null && !_inFlight.Contains(x.Id))
+                .OrderBy(x => x.CreatedAt)
+                .Take(batch)
+                .ToList();
+
+            // Claim them: a concurrent dispatcher will skip these (SKIP LOCKED).
+            foreach (var m in claimed) _inFlight.Add(m.Id);
         }
 
-        return Task.FromResult<IReadOnlyList<OutboxMessage>>(batchList);
-    }
-
-    public Task MarkUndeliveredAsync(IEnumerable<Guid> ids, CancellationToken ct)
-    {
-        var idList = ids.ToList();
-        UndeliveredMarkedCount.AddRange(idList);
-        foreach (var message in Messages)
+        var delivered = 0;
+        foreach (var message in claimed)
         {
-            if (idList.Contains(message.Id))
+            bool ok;
+            try
             {
-                message.DeliveredAt = null;
+                ok = await dispatch(message);
+            }
+            catch
+            {
+                ok = false;
+            }
+
+            lock (_gate)
+            {
+                if (ok)
+                {
+                    message.DeliveredAt = DateTime.UtcNow; // marked ONLY after success
+                    DeliveredMarked.Add(message.Id);
+                    delivered++;
+                }
+                _inFlight.Remove(message.Id); // release the claim (commit)
             }
         }
-        return Task.CompletedTask;
+
+        return delivered;
     }
 }
 
 /// <summary>Test-controlled publisher: success/failure is configurable.</summary>
 public sealed class ConfigurablePublisher : ITaskEventPublisher
 {
+    private readonly object _lock = new();
     public List<TaskChangedEvent> Published { get; } = new();
     public bool ShouldFail { get; set; }
 
     public Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default)
     {
         if (ShouldFail) throw new InvalidOperationException("RabbitMQ unavailable");
-        Published.Add(evt);
+        lock (_lock) { Published.Add(evt); }
         return Task.CompletedTask;
     }
 }
@@ -85,52 +114,49 @@ public sealed class OutboxDispatcherTests
         return (Task)method.Invoke(dispatcher, new object[] { ct })!;
     }
 
+    internal static OutboxMessage MakeMessage(TaskChangedEvent evt, TimeSpan? age = null) => new()
+    {
+        Id = Guid.NewGuid(),
+        EventType = evt.EventType,
+        Payload = System.Text.Json.JsonSerializer.Serialize(evt),
+        CreatedAt = DateTime.UtcNow - (age ?? TimeSpan.Zero)
+    };
+
     [Fact]
-    public async Task DispatchOnce_PublishesAndMarksDelivered()
+    public async Task DispatchOnce_Publishes_ThenMarksDelivered()
     {
         var repo = new FakeOutboxRepository();
         var publisher = new ConfigurablePublisher();
         var (dispatcher, _, _) = CreateDispatcher(repo, publisher);
 
         var evt = new TaskChangedEvent(Guid.NewGuid(), "Created", "Title", UserTaskStatus.New, DateTime.UtcNow);
-        repo.Messages.Add(new OutboxMessage
-        {
-            Id = Guid.NewGuid(),
-            EventType = "Created",
-            Payload = System.Text.Json.JsonSerializer.Serialize(evt),
-            CreatedAt = DateTime.UtcNow
-        });
+        repo.Messages.Add(MakeMessage(evt));
 
         await RunOneCycleAsync(dispatcher, CancellationToken.None);
 
         Assert.Single(publisher.Published);
         Assert.Equal("Created", publisher.Published[0].EventType);
-        // the message is marked as delivered (DeliveredAt != null)
+        // delivered ONLY after the publish succeeded
         Assert.NotNull(repo.Messages[0].DeliveredAt);
+        Assert.Contains(repo.Messages[0].Id, repo.DeliveredMarked);
     }
 
     [Fact]
-    public async Task DispatchOnce_PublishFailure_ReturnsMessageToQueue()
+    public async Task DispatchOnce_PublishFailure_LeavesMessagePending()
     {
         var repo = new FakeOutboxRepository();
         var publisher = new ConfigurablePublisher { ShouldFail = true };
         var (dispatcher, _, _) = CreateDispatcher(repo, publisher);
 
         var evt = new TaskChangedEvent(Guid.NewGuid(), "Updated", "Title", UserTaskStatus.InProgress, DateTime.UtcNow);
-        var msgId = Guid.NewGuid();
-        repo.Messages.Add(new OutboxMessage
-        {
-            Id = msgId,
-            EventType = "Updated",
-            Payload = System.Text.Json.JsonSerializer.Serialize(evt),
-            CreatedAt = DateTime.UtcNow
-        });
+        var message = MakeMessage(evt);
+        repo.Messages.Add(message);
 
         await RunOneCycleAsync(dispatcher, CancellationToken.None);
 
         Assert.Empty(publisher.Published);
-        // the message is returned to the queue for retry
-        Assert.Contains(msgId, repo.UndeliveredMarkedCount);
+        // the message stays pending (never marked delivered) so the next cycle retries it
+        Assert.DoesNotContain(message.Id, repo.DeliveredMarked);
         Assert.Null(repo.Messages[0].DeliveredAt);
     }
 
@@ -151,13 +177,7 @@ public sealed class OutboxDispatcherTests
         });
 
         var goodEvt = new TaskChangedEvent(Guid.NewGuid(), "Deleted", "Title", UserTaskStatus.Done, DateTime.UtcNow);
-        repo.Messages.Add(new OutboxMessage
-        {
-            Id = Guid.NewGuid(),
-            EventType = "Deleted",
-            Payload = System.Text.Json.JsonSerializer.Serialize(goodEvt),
-            CreatedAt = DateTime.UtcNow.AddMinutes(-1)
-        });
+        repo.Messages.Add(MakeMessage(goodEvt, TimeSpan.FromMinutes(1)));
 
         await RunOneCycleAsync(dispatcher, CancellationToken.None);
 

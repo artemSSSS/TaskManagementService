@@ -25,11 +25,13 @@ public interface ITaskRepository
     /// <summary>Marks a task for deletion.</summary>
     void Delete(TaskItem task);
 
-    /// <summary>Adds an event to the outbox within the current transaction.</summary>
+    /// <summary>
+    /// Adds an event to the outbox within the current transaction, in the
+    /// <b>pending</b> state (<see cref="OutboxMessage.DeliveredAt"/> is null).
+    /// It is the dispatcher - never the write request - that publishes it and
+    /// marks it delivered, which is what makes the outbox the single source of truth.
+    /// </summary>
     void AddOutboxMessage(OutboxMessage message);
-
-    /// <summary>Marks the specified outbox messages as delivered.</summary>
-    void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages);
 
     /// <summary>Saves changes to the database.</summary>
     Task SaveChangesAsync(CancellationToken ct);
@@ -37,19 +39,26 @@ public interface ITaskRepository
 
 /// <summary>
 /// Outbox repository for the background dispatcher.
-/// Dequeuing messages atomically blocks them from parallel dequeue
-/// (SKIP LOCKED), so the dispatcher never duplicates TaskService's fast publish.
+/// The dispatcher is the only publisher: it claims a batch of pending rows under
+/// <c>FOR UPDATE SKIP LOCKED</c> (holding the row locks for the whole
+/// publish-and-mark step) and marks each message delivered only <b>after</b> the
+/// publish succeeded. Because the claim and the mark share one transaction, several
+/// dispatchers running in parallel never process the same message.
 /// </summary>
 public interface IOutboxRepository
 {
     /// <summary>
-    /// Atomically dequeues a batch of undelivered messages for processing
-    /// (SKIP LOCKED) and saves Changes.
+    /// Claims up to <paramref name="batch"/> pending messages (oldest first,
+    /// atomically, <c>FOR UPDATE SKIP LOCKED</c>), invokes <paramref name="dispatch"/>
+    /// for each, and marks a message delivered only when the callback returns true.
+    /// A callback that returns false (or throws) leaves the message pending, so the
+    /// next cycle retries it; the successful ones in the same batch are still committed.
     /// </summary>
-    Task<IReadOnlyList<OutboxMessage>> DequeueUndeliveredAsync(int batch, CancellationToken ct);
-
-    /// <summary>Returns messages to the queue for redelivery (DeliveredAt = null).</summary>
-    Task MarkUndeliveredAsync(IEnumerable<Guid> ids, CancellationToken ct);
+    /// <returns>The number of messages actually delivered in this cycle.</returns>
+    Task<int> DispatchPendingAsync(
+        int batch,
+        Func<OutboxMessage, Task<bool>> dispatch,
+        CancellationToken ct);
 }
 
 /// <summary>Publisher of task change events to the message queue.</summary>

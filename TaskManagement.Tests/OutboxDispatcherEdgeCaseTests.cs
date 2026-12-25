@@ -34,13 +34,8 @@ public sealed class OutboxDispatcherEdgeCaseTests
         return (Task)method.Invoke(dispatcher, new object[] { ct })!;
     }
 
-    private static OutboxMessage MakeMessage(TaskChangedEvent evt, TimeSpan? age = null) => new()
-    {
-        Id = Guid.NewGuid(),
-        EventType = evt.EventType,
-        Payload = System.Text.Json.JsonSerializer.Serialize(evt),
-        CreatedAt = DateTime.UtcNow - (age ?? TimeSpan.Zero)
-    };
+    private static OutboxMessage MakeMessage(TaskChangedEvent evt, TimeSpan? age = null) =>
+        OutboxDispatcherTests.MakeMessage(evt, age);
 
     private static TaskChangedEvent MakeEvent(string type = "Created") =>
         new(Guid.NewGuid(), type, "Title", UserTaskStatus.New, DateTime.UtcNow);
@@ -95,7 +90,7 @@ public sealed class OutboxDispatcherEdgeCaseTests
     }
 
     [Fact]
-    public async Task PartialFailure_OnlyFailedMessagesReturnedToQueue()
+    public async Task PartialFailure_OnlyFailedMessagesStayPending()
     {
         var repo = new FakeOutboxRepository();
         var publisher = new SelectiveFailingPublisher(failingEventTypes: new[] { "Updated" });
@@ -113,8 +108,8 @@ public sealed class OutboxDispatcherEdgeCaseTests
         // good messages published despite the failing one in the middle
         Assert.Contains(publisher.Published, e => e.EventType == "Created");
         Assert.Contains(publisher.Published, e => e.EventType == "Deleted");
-        // the failing message is back in the queue
-        Assert.Contains(bad.Id, repo.UndeliveredMarkedCount);
+        // the failing message stays pending for the next cycle
+        Assert.DoesNotContain(bad.Id, repo.DeliveredMarked);
         Assert.Null(bad.DeliveredAt);
         // the good ones are delivered
         Assert.NotNull(good1.DeliveredAt);
@@ -130,7 +125,7 @@ public sealed class OutboxDispatcherEdgeCaseTests
 
         repo.Messages.Add(MakeMessage(MakeEvent()));
 
-        // cycle 1: broker down -> message stays in queue
+        // cycle 1: broker down -> message stays pending
         await RunOneCycleAsync(dispatcher, CancellationToken.None);
         Assert.Null(repo.Messages[0].DeliveredAt);
 
@@ -153,8 +148,7 @@ public sealed class OutboxDispatcherEdgeCaseTests
         var publisher = new ConfigurablePublisher();
         var (dispatcher, _, _) = CreateDispatcher(repo, publisher);
 
-        // more than one batch (BatchSize = 50): a single cycle must not process it all,
-        // but successive cycles must drain the backlog completely
+        // more than one batch (BatchSize = 50): successive cycles must drain it completely
         for (int i = 0; i < 137; i++)
         {
             repo.Messages.Add(MakeMessage(MakeEvent("Created"), TimeSpan.FromMinutes(10 - i * 0.01)));
@@ -170,12 +164,12 @@ public sealed class OutboxDispatcherEdgeCaseTests
     }
 
     [Fact]
-    public async Task DispatcherDoesNotThrow_WhenDequeueFails()
+    public async Task DispatcherDoesNotThrow_WhenClaimFails()
     {
-        // note: DispatchOnceAsync propagates the dequeue exception, but
+        // note: DispatchOnceAsync propagates the claim exception, but
         // ExecuteAsync catches it — here we check that a single cycle surfaces it,
         // so the background loop can log and continue.
-        var repo = new FakeOutboxRepository { ThrowOnDequeue = true };
+        var repo = new FakeOutboxRepository { ThrowOnClaim = true };
         var publisher = new ConfigurablePublisher();
         var (dispatcher, _, _) = CreateDispatcher(repo, publisher);
 

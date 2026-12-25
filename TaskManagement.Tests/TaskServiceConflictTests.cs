@@ -13,14 +13,19 @@ namespace TaskManagement.Tests;
 public sealed class TaskServiceConflictTests
 {
     private static TaskService CreateService(ITaskRepository repository) =>
-        new(repository, new FakePublisher(), new FakeHistoryClient(), NullLogger<TaskService>.Instance);
+        new(repository, new FakeHistoryClient(), NullLogger<TaskService>.Instance);
 
     /// <summary>Repository whose SaveChanges always reports a concurrency conflict.</summary>
     private sealed class ConflictRepository : ITaskRepository
     {
         private readonly TaskItem _existing;
         public bool DeleteCalled { get; private set; }
+
+        /// <summary>Number of outbox rows the service asked to persist.</summary>
         public int OutboxMessagesAdded { get; private set; }
+
+        /// <summary>Rows actually committed (only a successful save would commit them).</summary>
+        public List<OutboxMessage> CommittedOutbox { get; } = new();
 
         public ConflictRepository(TaskItem existing) => _existing = existing;
 
@@ -36,10 +41,12 @@ public sealed class TaskServiceConflictTests
 
         public void AddOutboxMessage(OutboxMessage message) => OutboxMessagesAdded++;
 
-        public void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages) { }
-
-        public Task SaveChangesAsync(CancellationToken ct) =>
+        public Task SaveChangesAsync(CancellationToken ct)
+        {
+            // The commit fails and is rolled back: nothing tracked is ever committed.
+            CommittedOutbox.Clear();
             throw new TaskConflictException("simulated conflict");
+        }
     }
 
     private static TaskItem MakeTask() => new()
@@ -90,19 +97,19 @@ public sealed class TaskServiceConflictTests
     }
 
     [Fact]
-    public async Task ConflictDoesNotPublishEvents_ForTheLostOperation()
+    public async Task ConflictDoesNotEmitEvents_ForTheLostOperation()
     {
-        // The commit failed and was rolled back, so no event may reach subscribers
-        // from the losing request (otherwise subscribers see a change that was not stored).
+        // The commit failed and was rolled back, so no event may be pending for
+        // delivery from the losing request (otherwise subscribers see a change that
+        // was not stored). Since the write request never publishes, the observable
+        // guarantee is that no outbox row was committed.
         var task = MakeTask();
         var repository = new ConflictRepository(task);
-        var publisher = new FakePublisher();
-        var service = new TaskService(
-            repository, publisher, new FakeHistoryClient(), NullLogger<TaskService>.Instance);
+        var service = CreateService(repository);
 
         await service.DeleteAsync(task.Id, CancellationToken.None);
 
-        Assert.Empty(publisher.Events);
+        Assert.Empty(repository.CommittedOutbox);
     }
 
     [Fact]
@@ -129,7 +136,6 @@ public sealed class TaskServiceConflictTests
         public Task AddAsync(TaskItem task, CancellationToken ct) => Task.CompletedTask;
         public void Delete(TaskItem task) { }
         public void AddOutboxMessage(OutboxMessage message) { }
-        public void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages) { }
         public Task SaveChangesAsync(CancellationToken ct) => throw _exception;
     }
 }

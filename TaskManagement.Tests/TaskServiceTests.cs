@@ -30,28 +30,15 @@ public class FakeRepository : ITaskRepository
 
     public void AddOutboxMessage(OutboxMessage message) => Outbox.Add(message);
 
-    public void MarkOutboxDelivered(IEnumerable<OutboxMessage> messages)
-    {
-        var now = DateTime.UtcNow;
-        foreach (var message in messages)
-        {
-            message.DeliveredAt = now;
-        }
-    }
-
     public virtual Task SaveChangesAsync(CancellationToken ct) => Task.CompletedTask;
-}
 
-/// <summary>Stub RabbitMQ publisher.</summary>
-public sealed class FakePublisher : ITaskEventPublisher
-{
-    public List<TaskChangedEvent> Events { get; } = new();
-
-    public Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default)
-    {
-        Events.Add(evt);
-        return Task.CompletedTask;
-    }
+    /// <summary>
+    /// Deserializes the outbox payloads: what TaskService "promises" to publish.
+    /// The write request only records these pending rows; the dispatcher publishes them.
+    /// </summary>
+    public IReadOnlyList<TaskChangedEvent> OutboxEvents() =>
+        Outbox.Select(m => System.Text.Json.JsonSerializer.Deserialize<TaskChangedEvent>(m.Payload)!)
+              .ToList();
 }
 
 /// <summary>Stub synchronous history client (reads the listener's event history).</summary>
@@ -69,17 +56,14 @@ public sealed class TaskServiceTests
 {
     private static TaskService CreateService(
         FakeRepository repository,
-        ITaskEventPublisher publisher,
         ITaskEventQueryClient historyClient) =>
-        new(repository, publisher, historyClient, NullLogger<TaskService>.Instance);
+        new(repository, historyClient, NullLogger<TaskService>.Instance);
 
     [Fact]
-    public async Task CreateAsync_SetsFields_AndPublishesEvent()
+    public async Task CreateAsync_SetsFields_AndWritesPendingOutboxEvent()
     {
         var repository = new FakeRepository();
-        var publisher = new FakePublisher();
-        var historyClient = new FakeHistoryClient();
-        var service = CreateService(repository, publisher, historyClient);
+        var service = CreateService(repository, new FakeHistoryClient());
 
         var task = await service.CreateAsync("Title", "Description", CancellationToken.None);
 
@@ -87,25 +71,20 @@ public sealed class TaskServiceTests
         Assert.Equal(UserTaskStatus.New, task.Status);
         Assert.Equal(task.CreatedAt, task.UpdatedAt);
 
-        // exactly one channel: the asynchronous publish. No duplicate sync write.
-        Assert.Single(publisher.Events);
-        Assert.Equal("Created", publisher.Events[0].EventType);
-        Assert.Single(repository.Outbox);
-
-        // successful publish marks the outbox as delivered — no duplicates for the dispatcher
-        Assert.NotNull(repository.Outbox[0].DeliveredAt);
+        // exactly one channel: a single pending outbox row. The request never publishes;
+        // the dispatcher will pick it up and mark it delivered after publishing.
+        var message = Assert.Single(repository.Outbox);
+        Assert.Null(message.DeliveredAt);
+        Assert.Equal("Created", repository.OutboxEvents().Single().EventType);
     }
 
     [Fact]
-    public async Task UpdateAsync_ChangesFields_AndPublishesUpdatedEvent()
+    public async Task UpdateAsync_ChangesFields_AndWritesUpdatedOutboxEvent()
     {
         var repository = new FakeRepository();
-        var publisher = new FakePublisher();
-        var historyClient = new FakeHistoryClient();
-        var service = CreateService(repository, publisher, historyClient);
+        var service = CreateService(repository, new FakeHistoryClient());
 
         var task = await service.CreateAsync("Old title", null, CancellationToken.None);
-        publisher.Events.Clear();
 
         var updated = await service.UpdateAsync(
             task.Id, "New title", null, UserTaskStatus.InProgress, CancellationToken.None);
@@ -114,43 +93,44 @@ public sealed class TaskServiceTests
         Assert.Equal("New title", updated!.Title);
         Assert.Equal(UserTaskStatus.InProgress, updated.Status);
         Assert.True(updated.UpdatedAt >= task.UpdatedAt);
-        Assert.Equal("Updated", publisher.Events.Single().EventType);
+
+        // create + update = two pending outbox rows, the last one being the update
+        Assert.Equal(2, repository.Outbox.Count);
+        Assert.All(repository.Outbox, m => Assert.Null(m.DeliveredAt));
+        Assert.Equal("Updated", repository.OutboxEvents().Last().EventType);
     }
 
     [Fact]
-    public async Task UpdateAsync_NonExistingTask_ReturnsNull_AndPublishesNothing()
+    public async Task UpdateAsync_NonExistingTask_ReturnsNull_AndWritesNothing()
     {
-        var publisher = new FakePublisher();
-        var service = CreateService(new FakeRepository(), publisher, new FakeHistoryClient());
+        var repository = new FakeRepository();
+        var service = CreateService(repository, new FakeHistoryClient());
 
         var result = await service.UpdateAsync(Guid.NewGuid(), null, null, null, CancellationToken.None);
 
         Assert.Null(result);
-        Assert.Empty(publisher.Events);
+        Assert.Empty(repository.Outbox);
     }
 
     [Fact]
-    public async Task DeleteAsync_RemovesTask_AndPublishesDeletedEvent()
+    public async Task DeleteAsync_RemovesTask_AndWritesDeletedOutboxEvent()
     {
         var repository = new FakeRepository();
-        var publisher = new FakePublisher();
-        var historyClient = new FakeHistoryClient();
-        var service = CreateService(repository, publisher, historyClient);
+        var service = CreateService(repository, new FakeHistoryClient());
 
         var task = await service.CreateAsync("Title", null, CancellationToken.None);
-        publisher.Events.Clear();
 
         var deleted = await service.DeleteAsync(task.Id, CancellationToken.None);
 
         Assert.True(deleted);
         Assert.Empty(repository.Items);
-        Assert.Equal("Deleted", publisher.Events.Single().EventType);
+        Assert.Equal("Deleted", repository.OutboxEvents().Last().EventType);
     }
 
     [Fact]
     public async Task DeleteAsync_NonExistingTask_ReturnsFalse()
     {
-        var service = CreateService(new FakeRepository(), new FakePublisher(), new FakeHistoryClient());
+        var service = CreateService(new FakeRepository(), new FakeHistoryClient());
 
         var deleted = await service.DeleteAsync(Guid.NewGuid(), CancellationToken.None);
 
@@ -158,16 +138,16 @@ public sealed class TaskServiceTests
     }
 
     [Fact]
-    public async Task PublishFailure_DoesNotBreakOperation_EventStaysInOutbox()
+    public async Task WriteRequest_NeverMarksTheEventDelivered_BrokerIsNotTouched()
     {
+        // The core property of the outbox pattern: the request only records the intent.
+        // Whether RabbitMQ is up or down is irrelevant here - the row stays pending and
+        // delivery is the dispatcher's job.
         var repository = new FakeRepository();
-        var publisher = new FailingPublisher();
-        var service = CreateService(repository, publisher, new FakeHistoryClient());
+        var service = CreateService(repository, new FakeHistoryClient());
 
-        var task = await service.CreateAsync("Title", null, CancellationToken.None);
+        await service.CreateAsync("T", null, CancellationToken.None);
 
-        // operation succeeds, event stays in the outbox for redelivery
-        Assert.Single(repository.Items);
         Assert.Single(repository.Outbox);
         Assert.Null(repository.Outbox[0].DeliveredAt);
     }
@@ -180,17 +160,11 @@ public sealed class TaskServiceTests
         historyClient.Events.Add(new TaskChangedEvent(
             taskId, "Created", "T", UserTaskStatus.New, DateTime.UtcNow));
 
-        var service = CreateService(new FakeRepository(), new FakePublisher(), historyClient);
+        var service = CreateService(new FakeRepository(), historyClient);
 
         var history = await service.GetHistoryAsync(taskId, CancellationToken.None);
 
         Assert.Single(history);
         Assert.Equal(taskId, history[0].TaskId);
-    }
-
-    private sealed class FailingPublisher : ITaskEventPublisher
-    {
-        public Task PublishAsync(TaskChangedEvent evt, CancellationToken ct = default) =>
-            throw new InvalidOperationException("RabbitMQ unavailable");
     }
 }
